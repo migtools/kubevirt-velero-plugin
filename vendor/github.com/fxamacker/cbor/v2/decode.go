@@ -4,6 +4,7 @@
 package cbor
 
 import (
+	"bytes"
 	"encoding"
 	"encoding/base64"
 	"encoding/binary"
@@ -15,7 +16,6 @@ import (
 	"math/big"
 	"reflect"
 	"strconv"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -39,7 +39,7 @@ import (
 // unmarshals CBOR into the value pointed to by the pointer.  If the
 // pointer is nil, Unmarshal creates a new value for it to point to.
 //
-// To unmarshal CBOR into an empty interface value, Unmarshal uses the
+// To unmarshal CBOR into a value of type any, Unmarshal uses the
 // following rules:
 //
 //	CBOR booleans decode to bool.
@@ -48,8 +48,8 @@ import (
 //	CBOR floating points decode to float64.
 //	CBOR byte strings decode to []byte.
 //	CBOR text strings decode to string.
-//	CBOR arrays decode to []interface{}.
-//	CBOR maps decode to map[interface{}]interface{}.
+//	CBOR arrays decode to []any.
+//	CBOR maps decode to map[any]any.
 //	CBOR null and undefined values decode to nil.
 //	CBOR times (tag 0 and 1) decode to time.Time.
 //	CBOR bignums (tag 2 and 3) decode to big.Int.
@@ -93,8 +93,8 @@ import (
 // and NaN float values decode to time.Time's zero value.
 //
 // To unmarshal CBOR null (0xf6) and undefined (0xf7) values into a
-// slice/map/pointer, Unmarshal sets Go value to nil.  Because null is often
-// used to mean "not present", unmarshalling CBOR null and undefined value
+// slice/map/pointer/interface, Unmarshal sets Go value to nil.  Because null is often
+// used to mean "not present", unmarshaling CBOR null and undefined value
 // into any other Go type has no effect and returns no error.
 //
 // Unmarshal supports CBOR tag 55799 (self-describe CBOR), tag 0 and 1 (time),
@@ -104,7 +104,7 @@ import (
 // if there are any remaining bytes following the first valid CBOR data item.
 // See UnmarshalFirst, if you want to unmarshal only the first
 // CBOR data item without ExtraneousDataError caused by remaining bytes.
-func Unmarshal(data []byte, v interface{}) error {
+func Unmarshal(data []byte, v any) error {
 	return defaultDecMode.Unmarshal(data, v)
 }
 
@@ -114,7 +114,7 @@ func Unmarshal(data []byte, v interface{}) error {
 // If v is nil, not a pointer, or a nil pointer, UnmarshalFirst returns an error.
 //
 // See the documentation for Unmarshal for details.
-func UnmarshalFirst(data []byte, v interface{}) (rest []byte, err error) {
+func UnmarshalFirst(data []byte, v any) (rest []byte, err error) {
 	return defaultDecMode.UnmarshalFirst(data, v)
 }
 
@@ -135,8 +135,8 @@ func Valid(data []byte) error {
 }
 
 // Wellformed checks whether data is a well-formed encoded CBOR data item and
-// that it complies with default restrictions such as MaxNestedLevels,
-// MaxArrayElements, MaxMapPairs, etc.
+// that it complies with default restrictions MaxNestedLevels, MaxArrayElements,
+// and MaxMapPairs.
 //
 // If there are any remaining bytes after the CBOR data item,
 // an ExtraneousDataError is returned.
@@ -149,6 +149,10 @@ func Wellformed(data []byte) error {
 // must copy the CBOR data if it needs to use it after returning.
 type Unmarshaler interface {
 	UnmarshalCBOR([]byte) error
+}
+
+type unmarshaler interface {
+	unmarshalCBOR([]byte) error
 }
 
 // InvalidUnmarshalError describes an invalid argument passed to Unmarshal.
@@ -193,12 +197,12 @@ func (e *InvalidMapKeyTypeError) Error() string {
 
 // DupMapKeyError describes detected duplicate map key in CBOR map.
 type DupMapKeyError struct {
-	Key   interface{}
+	Key   any
 	Index int
 }
 
 func (e *DupMapKeyError) Error() string {
-	return fmt.Sprintf("cbor: found duplicate map key \"%v\" at map element index %d", e.Key, e.Index)
+	return fmt.Sprintf("cbor: found duplicate map key %#v at map element index %d", e.Key, e.Index)
 }
 
 // UnknownFieldError describes detected unknown field in CBOR map when decoding to Go struct.
@@ -278,7 +282,7 @@ func newInadmissibleTagContentTypeError(
 }
 
 func newInadmissibleTagContentTypeErrorf(s string) *InadmissibleTagContentTypeError {
-	return &InadmissibleTagContentTypeError{s: "cbor: " + s} //nolint:goconst // ignore "cbor"
+	return &InadmissibleTagContentTypeError{s: "cbor: " + s}
 }
 
 func (e *InadmissibleTagContentTypeError) Error() string {
@@ -295,7 +299,7 @@ func (e *InadmissibleTagContentTypeError) Error() string {
 
 // DupMapKeyMode specifies how to enforce duplicate map key. Two map keys are considered duplicates if:
 //  1. When decoding into a struct, both keys match the same struct field. The keys are also
-//     considered duplicates if neither matches any field and decoding to interface{} would produce
+//     considered duplicates if neither matches any field and decoding to a value of type any would produce
 //     equal (==) values for both keys.
 //  2. When decoding into a map, both keys are equal (==) when decoded into values of the
 //     destination map's key type.
@@ -321,14 +325,14 @@ func (dmkm DupMapKeyMode) valid() bool {
 	return dmkm >= 0 && dmkm < maxDupMapKeyMode
 }
 
-// IndefLengthMode specifies whether to allow indefinite length items.
+// IndefLengthMode specifies whether to allow indefinite-length items.
 type IndefLengthMode int
 
 const (
-	// IndefLengthAllowed allows indefinite length items.
+	// IndefLengthAllowed allows indefinite-length items.
 	IndefLengthAllowed IndefLengthMode = iota
 
-	// IndefLengthForbidden disallows indefinite length items.
+	// IndefLengthForbidden disallows indefinite-length items.
 	IndefLengthForbidden
 
 	maxIndefLengthMode
@@ -356,11 +360,11 @@ func (tm TagsMode) valid() bool {
 }
 
 // IntDecMode specifies which Go type (int64, uint64, or big.Int) should
-// be used when decoding CBOR integers (major type 0 and 1) to Go interface{}.
+// be used when decoding CBOR integers (major type 0 and 1) to a value of type any.
 type IntDecMode int
 
 const (
-	// IntDecConvertNone affects how CBOR integers (major type 0 and 1) decode to Go interface{}.
+	// IntDecConvertNone affects how CBOR integers (major type 0 and 1) decode to a value of type any.
 	// It decodes CBOR unsigned integer (major type 0) to:
 	// - uint64
 	// It decodes CBOR negative integer (major type 1) to:
@@ -368,22 +372,23 @@ const (
 	// - big.Int or *big.Int (see BigIntDecMode) if value doesn't fit into int64
 	IntDecConvertNone IntDecMode = iota
 
-	// IntDecConvertSigned affects how CBOR integers (major type 0 and 1) decode to Go interface{}.
+	// IntDecConvertSigned affects how CBOR integers (major type 0 and 1) decode to a value of type any.
 	// It decodes CBOR integers (major type 0 and 1) to:
 	// - int64 if value fits
 	// - big.Int or *big.Int (see BigIntDecMode) if value < math.MinInt64
 	// - return UnmarshalTypeError if value > math.MaxInt64
+	//
 	// Deprecated: IntDecConvertSigned should not be used.
 	// Please use other options, such as IntDecConvertSignedOrError, IntDecConvertSignedOrBigInt, IntDecConvertNone.
 	IntDecConvertSigned
 
-	// IntDecConvertSignedOrFail affects how CBOR integers (major type 0 and 1) decode to Go interface{}.
+	// IntDecConvertSignedOrFail affects how CBOR integers (major type 0 and 1) decode to a value of type any.
 	// It decodes CBOR integers (major type 0 and 1) to:
 	// - int64 if value fits
 	// - return UnmarshalTypeError if value doesn't fit into int64
 	IntDecConvertSignedOrFail
 
-	// IntDecConvertSigned affects how CBOR integers (major type 0 and 1) decode to Go interface{}.
+	// IntDecConvertSignedOrBigInt affects how CBOR integers (major type 0 and 1) decode to a value of type any.
 	// It makes CBOR integers (major type 0 and 1) decode to:
 	// - int64 if value fits
 	// - big.Int or *big.Int (see BigIntDecMode) if value doesn't fit into int64
@@ -397,10 +402,10 @@ func (idm IntDecMode) valid() bool {
 }
 
 // MapKeyByteStringMode specifies how to decode CBOR byte string (major type 2)
-// as Go map key when decoding CBOR map key into an empty Go interface value.
+// as Go map key when decoding CBOR map key into a value of type any.
 // Specifically, this option applies when decoding CBOR map into
-// - Go empty interface, or
-// - Go map with empty interface as key type.
+// - any, or
+// - Go map with type any as key type.
 // The CBOR map key types handled by this option are
 // - byte string
 // - tagged byte string
@@ -415,7 +420,7 @@ const (
 	MapKeyByteStringAllowed MapKeyByteStringMode = iota
 
 	// MapKeyByteStringForbidden forbids CBOR byte string being decoded as Go map key.
-	// Attempting to decode CBOR byte string as map key into empty interface value
+	// Attempting to decode CBOR byte string as map key into a value of type any
 	// returns a decoding error.
 	MapKeyByteStringForbidden
 
@@ -484,16 +489,16 @@ func (fnmm FieldNameMatchingMode) valid() bool {
 	return fnmm >= 0 && fnmm < maxFieldNameMatchingMode
 }
 
-// BigIntDecMode specifies how to decode CBOR bignum to Go interface{}.
+// BigIntDecMode specifies how to decode CBOR bignum to a value of type any.
 type BigIntDecMode int
 
 const (
 	// BigIntDecodeValue makes CBOR bignum decode to big.Int (instead of *big.Int)
-	// when unmarshalling into a Go interface{}.
+	// when unmarshaling into a value of type any.
 	BigIntDecodeValue BigIntDecMode = iota
 
 	// BigIntDecodePointer makes CBOR bignum decode to *big.Int when
-	// unmarshalling into a Go interface{}.
+	// unmarshaling into a value of type any.
 	BigIntDecodePointer
 
 	maxBigIntDecMode
@@ -544,17 +549,17 @@ func (fnbsm FieldNameByteStringMode) valid() bool {
 	return fnbsm >= 0 && fnbsm < maxFieldNameByteStringMode
 }
 
-// UnrecognizedTagToAnyMode specifies how to decode unrecognized CBOR tag into an empty interface (any).
+// UnrecognizedTagToAnyMode specifies how to decode unrecognized CBOR tag into a value of type any.
 // Currently, recognized CBOR tag numbers are 0, 1, 2, 3, or registered by TagSet.
 type UnrecognizedTagToAnyMode int
 
 const (
 	// UnrecognizedTagNumAndContentToAny decodes CBOR tag number and tag content to cbor.Tag
-	// when decoding unrecognized CBOR tag into an empty interface.
+	// when decoding unrecognized CBOR tag into a value of type any.
 	UnrecognizedTagNumAndContentToAny UnrecognizedTagToAnyMode = iota
 
 	// UnrecognizedTagContentToAny decodes only CBOR tag content (into its default type)
-	// when decoding unrecognized CBOR tag into an empty interface.
+	// when decoding unrecognized CBOR tag into a value of type any.
 	UnrecognizedTagContentToAny
 
 	maxUnrecognizedTagToAny
@@ -564,21 +569,21 @@ func (uttam UnrecognizedTagToAnyMode) valid() bool {
 	return uttam >= 0 && uttam < maxUnrecognizedTagToAny
 }
 
-// TimeTagToAnyMode specifies how to decode CBOR tag 0 and 1 into an empty interface (any).
+// TimeTagToAnyMode specifies how to decode CBOR tag 0 and 1 into a value of type any.
 // Based on the specified mode, Unmarshal can return a time.Time value or a time string in a specific format.
 type TimeTagToAnyMode int
 
 const (
 	// TimeTagToTime decodes CBOR tag 0 and 1 into a time.Time value
-	// when decoding tag 0 or 1 into an empty interface.
+	// when decoding tag 0 or 1 into a value of type any.
 	TimeTagToTime TimeTagToAnyMode = iota
 
 	// TimeTagToRFC3339 decodes CBOR tag 0 and 1 into a time string in RFC3339 format
-	// when decoding tag 0 or 1 into an empty interface.
+	// when decoding tag 0 or 1 into a value of type any.
 	TimeTagToRFC3339
 
 	// TimeTagToRFC3339Nano decodes CBOR tag 0 and 1 into a time string in RFC3339Nano format
-	// when decoding tag 0 or 1 into an empty interface.
+	// when decoding tag 0 or 1 into a value of type any.
 	TimeTagToRFC3339Nano
 
 	maxTimeTagToAnyMode
@@ -606,7 +611,7 @@ func WithRejectedSimpleValue(sv SimpleValue) func(*SimpleValueRegistry) error {
 	}
 }
 
-// Creates a new SimpleValueRegistry. The registry state is initialized by executing the provided
+// NewSimpleValueRegistryFromDefaults creates a new SimpleValueRegistry. The registry state is initialized by executing the provided
 // functions in order against a registry that is pre-populated with the defaults for all well-formed
 // simple value numbers.
 func NewSimpleValueRegistryFromDefaults(fns ...func(*SimpleValueRegistry) error) (*SimpleValueRegistry, error) {
@@ -745,6 +750,25 @@ func (bum BinaryUnmarshalerMode) valid() bool {
 	return bum >= 0 && bum < maxBinaryUnmarshalerMode
 }
 
+// TextUnmarshalerMode specifies how to decode into types that implement
+// encoding.TextUnmarshaler.
+type TextUnmarshalerMode int
+
+const (
+	// TextUnmarshalerNone does not recognize TextUnmarshaler implementations during decode.
+	TextUnmarshalerNone TextUnmarshalerMode = iota
+
+	// TextUnmarshalerTextString will invoke UnmarshalText on the contents of a CBOR text
+	// string when decoding into a value that implements TextUnmarshaler.
+	TextUnmarshalerTextString
+
+	maxTextUnmarshalerMode
+)
+
+func (tum TextUnmarshalerMode) valid() bool {
+	return tum >= 0 && tum < maxTextUnmarshalerMode
+}
+
 // DecOptions specifies decoding options.
 type DecOptions struct {
 	// DupMapKey specifies whether to enforce duplicate map key.
@@ -787,18 +811,18 @@ type DecOptions struct {
 	// Default is 128*1024=131072 and it can be set to [16, 2147483647]
 	MaxMapPairs int
 
-	// IndefLength specifies whether to allow indefinite length CBOR items.
+	// IndefLength specifies whether to allow indefinite-length CBOR items.
 	IndefLength IndefLengthMode
 
 	// TagsMd specifies whether to allow CBOR tags (major type 6).
 	TagsMd TagsMode
 
-	// IntDec specifies which Go integer type (int64 or uint64) to use
-	// when decoding CBOR int (major type 0 and 1) to Go interface{}.
+	// IntDec specifies which Go integer type (int64, uint64, or [big.Int]) to use
+	// when decoding CBOR int (major type 0 and 1) to a value of type any.
 	IntDec IntDecMode
 
 	// MapKeyByteString specifies how to decode CBOR byte string as map key
-	// when decoding CBOR map with byte string key into an empty interface value.
+	// when decoding CBOR map with byte string key into a value of type any.
 	// By default, an error is returned when attempting to decode CBOR byte string
 	// as map key because Go doesn't allow []byte as map key.
 	MapKeyByteString MapKeyByteStringMode
@@ -807,8 +831,8 @@ type DecOptions struct {
 	ExtraReturnErrors ExtraDecErrorCond
 
 	// DefaultMapType specifies Go map type to create and decode to
-	// when unmarshalling CBOR into an empty interface value.
-	// By default, unmarshal uses map[interface{}]interface{}.
+	// when unmarshaling CBOR into a value of type any.
+	// By default, unmarshal uses map[any]any.
 	DefaultMapType reflect.Type
 
 	// UTF8 specifies if decoder should decode CBOR Text containing invalid UTF-8.
@@ -818,11 +842,11 @@ type DecOptions struct {
 	// FieldNameMatching specifies how string keys in CBOR maps are matched to Go struct field names.
 	FieldNameMatching FieldNameMatchingMode
 
-	// BigIntDec specifies how to decode CBOR bignum to Go interface{}.
+	// BigIntDec specifies how to decode CBOR bignum to a value of type any.
 	BigIntDec BigIntDecMode
 
 	// DefaultByteStringType is the Go type that should be produced when decoding a CBOR byte
-	// string into an empty interface value. Types to which a []byte is convertible are valid
+	// string into a value of type any. Types to which a []byte is convertible are valid
 	// for this option, except for array and pointer-to-array types. If nil, the default is
 	// []byte.
 	DefaultByteStringType reflect.Type
@@ -834,11 +858,11 @@ type DecOptions struct {
 	// Go struct field name.
 	FieldNameByteString FieldNameByteStringMode
 
-	// UnrecognizedTagToAny specifies how to decode unrecognized CBOR tag into an empty interface.
+	// UnrecognizedTagToAny specifies how to decode unrecognized CBOR tag into a value of type any.
 	// Currently, recognized CBOR tag numbers are 0, 1, 2, 3, or registered by TagSet.
 	UnrecognizedTagToAny UnrecognizedTagToAnyMode
 
-	// TimeTagToAny specifies how to decode CBOR tag 0 and 1 into an empty interface (any).
+	// TimeTagToAny specifies how to decode CBOR tag 0 and 1 into a value of type any.
 	// Based on the specified mode, Unmarshal can return a time.Time value or a time string in a specific format.
 	TimeTagToAny TimeTagToAnyMode
 
@@ -879,6 +903,15 @@ type DecOptions struct {
 	// BinaryUnmarshaler specifies how to decode into types that implement
 	// encoding.BinaryUnmarshaler.
 	BinaryUnmarshaler BinaryUnmarshalerMode
+
+	// TextUnmarshaler specifies how to decode into types that implement
+	// encoding.TextUnmarshaler.
+	TextUnmarshaler TextUnmarshalerMode
+
+	// JSONUnmarshalerTranscoder sets the transcoding scheme used to unmarshal types that
+	// implement json.Unmarshaler but do not also implement cbor.Unmarshaler. If nil, decoding
+	// behavior is not influenced by whether or not a type implements json.Unmarshaler.
+	JSONUnmarshalerTranscoder Transcoder
 }
 
 // DecMode returns DecMode with immutable options and no tags (safe for concurrency).
@@ -903,7 +936,7 @@ func (opts DecOptions) validForTags(tags TagSet) error { //nolint:gocritic // ig
 			tagNumExpectedLaterEncodingBase16,
 		} {
 			if rt := tags.getTypeFromTagNum([]uint64{tagNum}); rt != nil {
-				return fmt.Errorf("cbor: DecMode with non-default StringExpectedEncoding or ByteSliceExpectedEncoding treats tag %d as built-in and conflicts with the provided TagSet's registration of %v", tagNum, rt)
+				return fmt.Errorf("cbor: DecMode with ByteStringToString set to ByteStringToStringAllowedWithExpectedLaterEncoding or non-default ByteStringExpectedFormat treats tag %d as built-in and conflicts with the provided TagSet's registration of %v", tagNum, rt)
 			}
 		}
 
@@ -977,86 +1010,83 @@ var defaultSimpleValues = func() *SimpleValueRegistry {
 //nolint:gocyclo // Each option comes with some manageable boilerplate
 func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore hugeParam
 	if !opts.DupMapKey.valid() {
-		return nil, errors.New("cbor: invalid DupMapKey " + strconv.Itoa(int(opts.DupMapKey)))
+		return nil, invalidDecOptionError("DupMapKey", int(opts.DupMapKey))
 	}
 
 	if !opts.TimeTag.valid() {
-		return nil, errors.New("cbor: invalid TimeTag " + strconv.Itoa(int(opts.TimeTag)))
+		return nil, invalidDecOptionError("TimeTag", int(opts.TimeTag))
 	}
 
 	if !opts.IndefLength.valid() {
-		return nil, errors.New("cbor: invalid IndefLength " + strconv.Itoa(int(opts.IndefLength)))
+		return nil, invalidDecOptionError("IndefLength", int(opts.IndefLength))
 	}
 
 	if !opts.TagsMd.valid() {
-		return nil, errors.New("cbor: invalid TagsMd " + strconv.Itoa(int(opts.TagsMd)))
+		return nil, invalidDecOptionError("TagsMd", int(opts.TagsMd))
 	}
 
 	if !opts.IntDec.valid() {
-		return nil, errors.New("cbor: invalid IntDec " + strconv.Itoa(int(opts.IntDec)))
+		return nil, invalidDecOptionError("IntDec", int(opts.IntDec))
 	}
 
 	if !opts.MapKeyByteString.valid() {
-		return nil, errors.New("cbor: invalid MapKeyByteString " + strconv.Itoa(int(opts.MapKeyByteString)))
+		return nil, invalidDecOptionError("MapKeyByteString", int(opts.MapKeyByteString))
 	}
 
 	if opts.MaxNestedLevels == 0 {
 		opts.MaxNestedLevels = defaultMaxNestedLevels
 	} else if opts.MaxNestedLevels < minMaxNestedLevels || opts.MaxNestedLevels > maxMaxNestedLevels {
-		return nil, errors.New("cbor: invalid MaxNestedLevels " + strconv.Itoa(opts.MaxNestedLevels) +
-			" (range is [" + strconv.Itoa(minMaxNestedLevels) + ", " + strconv.Itoa(maxMaxNestedLevels) + "])")
+		return nil, invalidDecOptionRangeError("MaxNestedLevels", opts.MaxNestedLevels, minMaxNestedLevels, maxMaxNestedLevels)
 	}
 
 	if opts.MaxArrayElements == 0 {
 		opts.MaxArrayElements = defaultMaxArrayElements
 	} else if opts.MaxArrayElements < minMaxArrayElements || opts.MaxArrayElements > maxMaxArrayElements {
-		return nil, errors.New("cbor: invalid MaxArrayElements " + strconv.Itoa(opts.MaxArrayElements) +
-			" (range is [" + strconv.Itoa(minMaxArrayElements) + ", " + strconv.Itoa(maxMaxArrayElements) + "])")
+		return nil, invalidDecOptionRangeError("MaxArrayElements", opts.MaxArrayElements, minMaxArrayElements, maxMaxArrayElements)
 	}
 
 	if opts.MaxMapPairs == 0 {
 		opts.MaxMapPairs = defaultMaxMapPairs
 	} else if opts.MaxMapPairs < minMaxMapPairs || opts.MaxMapPairs > maxMaxMapPairs {
-		return nil, errors.New("cbor: invalid MaxMapPairs " + strconv.Itoa(opts.MaxMapPairs) +
-			" (range is [" + strconv.Itoa(minMaxMapPairs) + ", " + strconv.Itoa(maxMaxMapPairs) + "])")
+		return nil, invalidDecOptionRangeError("MaxMapPairs", opts.MaxMapPairs, minMaxMapPairs, maxMaxMapPairs)
 	}
 
 	if !opts.ExtraReturnErrors.valid() {
-		return nil, errors.New("cbor: invalid ExtraReturnErrors " + strconv.Itoa(int(opts.ExtraReturnErrors)))
+		return nil, invalidDecOptionError("ExtraReturnErrors", int(opts.ExtraReturnErrors))
 	}
 
 	if opts.DefaultMapType != nil && opts.DefaultMapType.Kind() != reflect.Map {
-		return nil, fmt.Errorf("cbor: invalid DefaultMapType %s", opts.DefaultMapType)
+		return nil, invalidDecOptionTypeError("DefaultMapType", opts.DefaultMapType, "not of kind map")
 	}
 
 	if !opts.UTF8.valid() {
-		return nil, errors.New("cbor: invalid UTF8 " + strconv.Itoa(int(opts.UTF8)))
+		return nil, invalidDecOptionError("UTF8", int(opts.UTF8))
 	}
 
 	if !opts.FieldNameMatching.valid() {
-		return nil, errors.New("cbor: invalid FieldNameMatching " + strconv.Itoa(int(opts.FieldNameMatching)))
+		return nil, invalidDecOptionError("FieldNameMatching", int(opts.FieldNameMatching))
 	}
 
 	if !opts.BigIntDec.valid() {
-		return nil, errors.New("cbor: invalid BigIntDec " + strconv.Itoa(int(opts.BigIntDec)))
+		return nil, invalidDecOptionError("BigIntDec", int(opts.BigIntDec))
 	}
 
 	if opts.DefaultByteStringType != nil &&
 		opts.DefaultByteStringType.Kind() != reflect.String &&
-		(opts.DefaultByteStringType.Kind() != reflect.Slice || opts.DefaultByteStringType.Elem().Kind() != reflect.Uint8) {
-		return nil, fmt.Errorf("cbor: invalid DefaultByteStringType: %s is not of kind string or []uint8", opts.DefaultByteStringType)
+		(opts.DefaultByteStringType.Kind() != reflect.Slice || opts.DefaultByteStringType.Elem() != typeByte) {
+		return nil, invalidDecOptionTypeError("DefaultByteStringType", opts.DefaultByteStringType, "not of kind string or []uint8")
 	}
 
 	if !opts.ByteStringToString.valid() {
-		return nil, errors.New("cbor: invalid ByteStringToString " + strconv.Itoa(int(opts.ByteStringToString)))
+		return nil, invalidDecOptionError("ByteStringToString", int(opts.ByteStringToString))
 	}
 
 	if !opts.FieldNameByteString.valid() {
-		return nil, errors.New("cbor: invalid FieldNameByteString " + strconv.Itoa(int(opts.FieldNameByteString)))
+		return nil, invalidDecOptionError("FieldNameByteString", int(opts.FieldNameByteString))
 	}
 
 	if !opts.UnrecognizedTagToAny.valid() {
-		return nil, errors.New("cbor: invalid UnrecognizedTagToAnyMode " + strconv.Itoa(int(opts.UnrecognizedTagToAny)))
+		return nil, invalidDecOptionError("UnrecognizedTagToAny", int(opts.UnrecognizedTagToAny))
 	}
 	simpleValues := opts.SimpleValues
 	if simpleValues == nil {
@@ -1064,63 +1094,126 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 	}
 
 	if !opts.TimeTagToAny.valid() {
-		return nil, errors.New("cbor: invalid TimeTagToAny " + strconv.Itoa(int(opts.TimeTagToAny)))
+		return nil, invalidDecOptionError("TimeTagToAny", int(opts.TimeTagToAny))
 	}
 
 	if !opts.NaN.valid() {
-		return nil, errors.New("cbor: invalid NaNDec " + strconv.Itoa(int(opts.NaN)))
+		return nil, invalidDecOptionError("NaN", int(opts.NaN))
 	}
 
 	if !opts.Inf.valid() {
-		return nil, errors.New("cbor: invalid InfDec " + strconv.Itoa(int(opts.Inf)))
+		return nil, invalidDecOptionError("Inf", int(opts.Inf))
 	}
 
 	if !opts.ByteStringToTime.valid() {
-		return nil, errors.New("cbor: invalid ByteStringToTime " + strconv.Itoa(int(opts.ByteStringToTime)))
+		return nil, invalidDecOptionError("ByteStringToTime", int(opts.ByteStringToTime))
 	}
 
 	if !opts.ByteStringExpectedFormat.valid() {
-		return nil, errors.New("cbor: invalid ByteStringExpectedFormat " + strconv.Itoa(int(opts.ByteStringExpectedFormat)))
+		return nil, invalidDecOptionError("ByteStringExpectedFormat", int(opts.ByteStringExpectedFormat))
 	}
 
 	if !opts.BignumTag.valid() {
-		return nil, errors.New("cbor: invalid BignumTag " + strconv.Itoa(int(opts.BignumTag)))
+		return nil, invalidDecOptionError("BignumTag", int(opts.BignumTag))
 	}
 
 	if !opts.BinaryUnmarshaler.valid() {
-		return nil, errors.New("cbor: invalid BinaryUnmarshaler " + strconv.Itoa(int(opts.BinaryUnmarshaler)))
+		return nil, invalidDecOptionError("BinaryUnmarshaler", int(opts.BinaryUnmarshaler))
+	}
+
+	if !opts.TextUnmarshaler.valid() {
+		return nil, invalidDecOptionError("TextUnmarshaler", int(opts.TextUnmarshaler))
 	}
 
 	dm := decMode{
-		dupMapKey:                opts.DupMapKey,
-		timeTag:                  opts.TimeTag,
-		maxNestedLevels:          opts.MaxNestedLevels,
-		maxArrayElements:         opts.MaxArrayElements,
-		maxMapPairs:              opts.MaxMapPairs,
-		indefLength:              opts.IndefLength,
-		tagsMd:                   opts.TagsMd,
-		intDec:                   opts.IntDec,
-		mapKeyByteString:         opts.MapKeyByteString,
-		extraReturnErrors:        opts.ExtraReturnErrors,
-		defaultMapType:           opts.DefaultMapType,
-		utf8:                     opts.UTF8,
-		fieldNameMatching:        opts.FieldNameMatching,
-		bigIntDec:                opts.BigIntDec,
-		defaultByteStringType:    opts.DefaultByteStringType,
-		byteStringToString:       opts.ByteStringToString,
-		fieldNameByteString:      opts.FieldNameByteString,
-		unrecognizedTagToAny:     opts.UnrecognizedTagToAny,
-		timeTagToAny:             opts.TimeTagToAny,
-		simpleValues:             simpleValues,
-		nanDec:                   opts.NaN,
-		infDec:                   opts.Inf,
-		byteStringToTime:         opts.ByteStringToTime,
-		byteStringExpectedFormat: opts.ByteStringExpectedFormat,
-		bignumTag:                opts.BignumTag,
-		binaryUnmarshaler:        opts.BinaryUnmarshaler,
+		dupMapKey:                 opts.DupMapKey,
+		timeTag:                   opts.TimeTag,
+		maxNestedLevels:           opts.MaxNestedLevels,
+		maxArrayElements:          opts.MaxArrayElements,
+		maxMapPairs:               opts.MaxMapPairs,
+		indefLength:               opts.IndefLength,
+		tagsMd:                    opts.TagsMd,
+		intDec:                    opts.IntDec,
+		mapKeyByteString:          opts.MapKeyByteString,
+		extraReturnErrors:         opts.ExtraReturnErrors,
+		defaultMapType:            opts.DefaultMapType,
+		utf8:                      opts.UTF8,
+		fieldNameMatching:         opts.FieldNameMatching,
+		bigIntDec:                 opts.BigIntDec,
+		defaultByteStringType:     opts.DefaultByteStringType,
+		byteStringToString:        opts.ByteStringToString,
+		fieldNameByteString:       opts.FieldNameByteString,
+		unrecognizedTagToAny:      opts.UnrecognizedTagToAny,
+		timeTagToAny:              opts.TimeTagToAny,
+		simpleValues:              simpleValues,
+		nan:                       opts.NaN,
+		inf:                       opts.Inf,
+		byteStringToTime:          opts.ByteStringToTime,
+		byteStringExpectedFormat:  opts.ByteStringExpectedFormat,
+		bignumTag:                 opts.BignumTag,
+		binaryUnmarshaler:         opts.BinaryUnmarshaler,
+		textUnmarshaler:           opts.TextUnmarshaler,
+		jsonUnmarshalerTranscoder: opts.JSONUnmarshalerTranscoder,
 	}
 
+	dm.wellformedSyntaxMode = newWellformedSyntaxMode(&dm)
+
 	return &dm, nil
+}
+
+// invalidDecOptionError returns an error for an invalid DecOptions field value.
+// The option parameter must be the DecOptions field name (e.g., "DupMapKey").
+func invalidDecOptionError(option string, value int) error {
+	return errors.New("cbor: invalid " + option + " " + strconv.Itoa(value))
+}
+
+// invalidDecOptionRangeError returns an error for a DecOptions field value
+// outside of the range [minValue, maxValue].
+// The option parameter must be the DecOptions field name (e.g., "MaxNestedLevels").
+func invalidDecOptionRangeError(option string, value, minValue, maxValue int) error {
+	return errors.New("cbor: invalid " + option + " " + strconv.Itoa(value) +
+		" (range is [" + strconv.Itoa(minValue) + ", " + strconv.Itoa(maxValue) + "])")
+}
+
+// invalidDecOptionTypeError returns an error for a DecOptions field with an invalid reflect.Type value.
+// The option parameter must be the DecOptions field name (e.g., "DefaultMapType").
+func invalidDecOptionTypeError(option string, t reflect.Type, reason string) error {
+	return errors.New("cbor: invalid " + option + " " + t.String() + " (" + reason + ")")
+}
+
+// newWellformedSyntaxMode returns decMode for wellformedness syntax and
+// resource checks.  The returned decMode keeps user specified resource
+// limitations (maxNestedLevels, maxArrayElements, maxMapPairs), and
+// sets all value and serialization limitations to allowed.
+// NOTE: newWellformedSyntaxMode returns dm parameter if dm parameter
+// doesn't have any value and serialization limitations.
+func newWellformedSyntaxMode(dm *decMode) *decMode {
+	// NOTE: this function is written to be inlinable.
+	// NOTE: When adding a value or serialization restriction to wellformed(),
+	// the restriction must be allowed here.
+	if dm.nan == NaNDecodeAllowed &&
+		dm.inf == InfDecodeAllowed &&
+		dm.indefLength == IndefLengthAllowed &&
+		dm.tagsMd == TagsAllowed &&
+		dm.bignumTag == BignumTagAllowed &&
+		dm.simpleValues == defaultSimpleValues {
+		return dm
+	}
+
+	return &decMode{
+		// resource limitations
+		maxNestedLevels:  dm.maxNestedLevels,
+		maxArrayElements: dm.maxArrayElements,
+		maxMapPairs:      dm.maxMapPairs,
+		// value limitations
+		nan:          NaNDecodeAllowed,
+		inf:          InfDecodeAllowed,
+		tagsMd:       TagsAllowed,
+		bignumTag:    BignumTagAllowed,
+		simpleValues: defaultSimpleValues,
+		// serialization limitation
+		indefLength: IndefLengthAllowed,
+	}
 }
 
 // DecMode is the main interface for CBOR decoding.
@@ -1130,7 +1223,7 @@ type DecMode interface {
 	// Unmarshal returns an error.
 	//
 	// See the documentation for Unmarshal for details.
-	Unmarshal(data []byte, v interface{}) error
+	Unmarshal(data []byte, v any) error
 
 	// UnmarshalFirst parses the first CBOR data item into the value pointed to by v
 	// using the decoding mode.  Any remaining bytes are returned in rest.
@@ -1138,7 +1231,7 @@ type DecMode interface {
 	// If v is nil, not a pointer, or a nil pointer, UnmarshalFirst returns an error.
 	//
 	// See the documentation for Unmarshal for details.
-	UnmarshalFirst(data []byte, v interface{}) (rest []byte, err error)
+	UnmarshalFirst(data []byte, v any) (rest []byte, err error)
 
 	// Valid checks whether data is a well-formed encoded CBOR data item and
 	// that it complies with configurable restrictions such as MaxNestedLevels,
@@ -1155,8 +1248,9 @@ type DecMode interface {
 	Valid(data []byte) error
 
 	// Wellformed checks whether data is a well-formed encoded CBOR data item and
-	// that it complies with configurable restrictions such as MaxNestedLevels,
-	// MaxArrayElements, MaxMapPairs, etc.
+	// that it complies with configurable restrictions: the resource limits
+	// MaxNestedLevels, MaxArrayElements, MaxMapPairs, and other decoding
+	// restrictions NaN, Inf, SimpleValues, BignumTag, TagsMd, and IndefLength.
 	//
 	// If there are any remaining bytes after the CBOR data item,
 	// an ExtraneousDataError is returned.
@@ -1170,33 +1264,43 @@ type DecMode interface {
 }
 
 type decMode struct {
-	tags                     tagProvider
-	dupMapKey                DupMapKeyMode
-	timeTag                  DecTagMode
-	maxNestedLevels          int
-	maxArrayElements         int
-	maxMapPairs              int
-	indefLength              IndefLengthMode
-	tagsMd                   TagsMode
-	intDec                   IntDecMode
-	mapKeyByteString         MapKeyByteStringMode
-	extraReturnErrors        ExtraDecErrorCond
-	defaultMapType           reflect.Type
-	utf8                     UTF8Mode
-	fieldNameMatching        FieldNameMatchingMode
-	bigIntDec                BigIntDecMode
-	defaultByteStringType    reflect.Type
-	byteStringToString       ByteStringToStringMode
-	fieldNameByteString      FieldNameByteStringMode
-	unrecognizedTagToAny     UnrecognizedTagToAnyMode
-	timeTagToAny             TimeTagToAnyMode
-	simpleValues             *SimpleValueRegistry
-	nanDec                   NaNMode
-	infDec                   InfMode
-	byteStringToTime         ByteStringToTimeMode
-	byteStringExpectedFormat ByteStringExpectedFormatMode
-	bignumTag                BignumTagMode
-	binaryUnmarshaler        BinaryUnmarshalerMode
+	tags                      tagProvider
+	dupMapKey                 DupMapKeyMode
+	timeTag                   DecTagMode
+	maxNestedLevels           int
+	maxArrayElements          int
+	maxMapPairs               int
+	indefLength               IndefLengthMode
+	tagsMd                    TagsMode
+	intDec                    IntDecMode
+	mapKeyByteString          MapKeyByteStringMode
+	extraReturnErrors         ExtraDecErrorCond
+	defaultMapType            reflect.Type
+	utf8                      UTF8Mode
+	fieldNameMatching         FieldNameMatchingMode
+	bigIntDec                 BigIntDecMode
+	defaultByteStringType     reflect.Type
+	byteStringToString        ByteStringToStringMode
+	fieldNameByteString       FieldNameByteStringMode
+	unrecognizedTagToAny      UnrecognizedTagToAnyMode
+	timeTagToAny              TimeTagToAnyMode
+	simpleValues              *SimpleValueRegistry
+	nan                       NaNMode
+	inf                       InfMode
+	byteStringToTime          ByteStringToTimeMode
+	byteStringExpectedFormat  ByteStringExpectedFormatMode
+	bignumTag                 BignumTagMode
+	binaryUnmarshaler         BinaryUnmarshalerMode
+	textUnmarshaler           TextUnmarshalerMode
+	jsonUnmarshalerTranscoder Transcoder
+
+	// wellformedSyntaxMode is used for wellformedness syntax and resource limitation checks.
+	// wellformedSyntaxMode has all user configured resource limitations (maxNestedLevels,
+	// maxArrayElements, maxMapPairs) without any value and serialization limitations
+	// (nan, inf, indefLength, tagsMd, bignumTag, simpleValues).
+	// NOTE: wellformedSyntaxMode is set by DecOptions.decMode().  If decMode doesn't have
+	// any value and serialization limitation, decMode.wellformedSyntaxMode == decMode.
+	wellformedSyntaxMode *decMode
 }
 
 var defaultDecMode, _ = DecOptions{}.decMode()
@@ -1211,32 +1315,34 @@ func (dm *decMode) DecOptions() DecOptions {
 	}
 
 	return DecOptions{
-		DupMapKey:                dm.dupMapKey,
-		TimeTag:                  dm.timeTag,
-		MaxNestedLevels:          dm.maxNestedLevels,
-		MaxArrayElements:         dm.maxArrayElements,
-		MaxMapPairs:              dm.maxMapPairs,
-		IndefLength:              dm.indefLength,
-		TagsMd:                   dm.tagsMd,
-		IntDec:                   dm.intDec,
-		MapKeyByteString:         dm.mapKeyByteString,
-		ExtraReturnErrors:        dm.extraReturnErrors,
-		DefaultMapType:           dm.defaultMapType,
-		UTF8:                     dm.utf8,
-		FieldNameMatching:        dm.fieldNameMatching,
-		BigIntDec:                dm.bigIntDec,
-		DefaultByteStringType:    dm.defaultByteStringType,
-		ByteStringToString:       dm.byteStringToString,
-		FieldNameByteString:      dm.fieldNameByteString,
-		UnrecognizedTagToAny:     dm.unrecognizedTagToAny,
-		TimeTagToAny:             dm.timeTagToAny,
-		SimpleValues:             simpleValues,
-		NaN:                      dm.nanDec,
-		Inf:                      dm.infDec,
-		ByteStringToTime:         dm.byteStringToTime,
-		ByteStringExpectedFormat: dm.byteStringExpectedFormat,
-		BignumTag:                dm.bignumTag,
-		BinaryUnmarshaler:        dm.binaryUnmarshaler,
+		DupMapKey:                 dm.dupMapKey,
+		TimeTag:                   dm.timeTag,
+		MaxNestedLevels:           dm.maxNestedLevels,
+		MaxArrayElements:          dm.maxArrayElements,
+		MaxMapPairs:               dm.maxMapPairs,
+		IndefLength:               dm.indefLength,
+		TagsMd:                    dm.tagsMd,
+		IntDec:                    dm.intDec,
+		MapKeyByteString:          dm.mapKeyByteString,
+		ExtraReturnErrors:         dm.extraReturnErrors,
+		DefaultMapType:            dm.defaultMapType,
+		UTF8:                      dm.utf8,
+		FieldNameMatching:         dm.fieldNameMatching,
+		BigIntDec:                 dm.bigIntDec,
+		DefaultByteStringType:     dm.defaultByteStringType,
+		ByteStringToString:        dm.byteStringToString,
+		FieldNameByteString:       dm.fieldNameByteString,
+		UnrecognizedTagToAny:      dm.unrecognizedTagToAny,
+		TimeTagToAny:              dm.timeTagToAny,
+		SimpleValues:              simpleValues,
+		NaN:                       dm.nan,
+		Inf:                       dm.inf,
+		ByteStringToTime:          dm.byteStringToTime,
+		ByteStringExpectedFormat:  dm.byteStringExpectedFormat,
+		BignumTag:                 dm.bignumTag,
+		BinaryUnmarshaler:         dm.binaryUnmarshaler,
+		TextUnmarshaler:           dm.textUnmarshaler,
+		JSONUnmarshalerTranscoder: dm.jsonUnmarshalerTranscoder,
 	}
 }
 
@@ -1245,7 +1351,7 @@ func (dm *decMode) DecOptions() DecOptions {
 // Unmarshal returns an error.
 //
 // See the documentation for Unmarshal for details.
-func (dm *decMode) Unmarshal(data []byte, v interface{}) error {
+func (dm *decMode) Unmarshal(data []byte, v any) error {
 	d := decoder{data: data, dm: dm}
 
 	// Check well-formedness.
@@ -1265,7 +1371,7 @@ func (dm *decMode) Unmarshal(data []byte, v interface{}) error {
 // If v is nil, not a pointer, or a nil pointer, UnmarshalFirst returns an error.
 //
 // See the documentation for Unmarshal for details.
-func (dm *decMode) UnmarshalFirst(data []byte, v interface{}) (rest []byte, err error) {
+func (dm *decMode) UnmarshalFirst(data []byte, v any) (rest []byte, err error) {
 	d := decoder{data: data, dm: dm}
 
 	// check well-formedness.
@@ -1305,8 +1411,9 @@ func (dm *decMode) Valid(data []byte) error {
 }
 
 // Wellformed checks whether data is a well-formed encoded CBOR data item and
-// that it complies with configurable restrictions such as MaxNestedLevels,
-// MaxArrayElements, MaxMapPairs, etc.
+// that it complies with configurable restrictions: the resource limits
+// MaxNestedLevels, MaxArrayElements, MaxMapPairs, and other decoding
+// restrictions NaN, Inf, SimpleValues, BignumTag, TagsMd, and IndefLength.
 //
 // If there are any remaining bytes after the CBOR data item,
 // an ExtraneousDataError is returned.
@@ -1341,13 +1448,13 @@ type decoder struct {
 // If CBOR data item fails to be decoded into v,
 // error is returned and offset is moved to the next CBOR data item.
 // Precondition: d.data contains at least one well-formed CBOR data item.
-func (d *decoder) value(v interface{}) error {
+func (d *decoder) value(v any) error {
 	// v can't be nil, non-pointer, or nil pointer value.
 	if v == nil {
 		return &InvalidUnmarshalError{"cbor: Unmarshal(nil)"}
 	}
 	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Ptr {
+	if rv.Kind() != reflect.Pointer {
 		return &InvalidUnmarshalError{"cbor: Unmarshal(non-pointer " + rv.Type().String() + ")"}
 	} else if rv.IsNil() {
 		return &InvalidUnmarshalError{"cbor: Unmarshal(nil " + rv.Type().String() + ")"}
@@ -1359,18 +1466,40 @@ func (d *decoder) value(v interface{}) error {
 // parseToValue decodes CBOR data to value.  It assumes data is well-formed,
 // and does not perform bounds checking.
 func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolint:gocyclo
+	// Strip self-described CBOR tag number before checking for CBOR null/undefined,
+	// so that 55799(null) decodes the same as null.
+	for d.nextCBORType() == cborTypeTag {
+		off := d.off
+		_, _, tagNum := d.readHead()
+		if tagNum != tagNumSelfDescribedCBOR {
+			d.off = off
+			break
+		}
+	}
 
-	// Decode CBOR nil or CBOR undefined to pointer value by setting pointer value to nil.
-	if d.nextCBORNil() && v.Kind() == reflect.Ptr {
+	// Decode CBOR null or undefined values into a pointer or interface by setting it to nil.
+	if d.nextCBORNil() && (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) {
 		d.skip()
-		v.Set(reflect.Zero(v.Type()))
+		v.SetZero()
 		return nil
 	}
 
 	if tInfo.spclType == specialTypeIface {
 		if !v.IsNil() {
+			// Decode into the value in the interface only if the value is a non-nil pointer.
+			// Any other value in the interface is unaddressable and can't be decoded into.
+			e := v.Elem()
+			if e.Kind() != reflect.Pointer || e.IsNil() {
+				cType := d.nextCBORType()
+				d.skip()
+				return &UnmarshalTypeError{
+					CBORType: cType.String(),
+					GoType:   tInfo.nonPtrType.String(),
+				}
+			}
+
 			// Use value type
-			v = v.Elem()
+			v = e
 			tInfo = getTypeInfo(v.Type())
 		} else { //nolint:gocritic
 			// Create and use registered type if CBOR data is registered tag
@@ -1379,7 +1508,7 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 				off := d.off
 				var tagNums []uint64
 				for d.nextCBORType() == cborTypeTag {
-					_, _, tagNum := d.getHead()
+					_, _, tagNum := d.readHead()
 					tagNums = append(tagNums, tagNum)
 				}
 				d.off = off
@@ -1387,7 +1516,7 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 				registeredType := d.dm.tags.getTypeFromTagNum(tagNums)
 				if registeredType != nil {
 					if registeredType.Implements(tInfo.nonPtrType) ||
-						reflect.PtrTo(registeredType).Implements(tInfo.nonPtrType) {
+						reflect.PointerTo(registeredType).Implements(tInfo.nonPtrType) {
 						v.Set(reflect.New(registeredType))
 						v = v.Elem()
 						tInfo = getTypeInfo(registeredType)
@@ -1399,7 +1528,7 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 
 	// Create new value for the pointer v to point to.
 	// At this point, CBOR value is not nil/undefined if v is a pointer.
-	for v.Kind() == reflect.Ptr {
+	for v.Kind() == reflect.Pointer {
 		if v.IsNil() {
 			if !v.CanSet() {
 				d.skip()
@@ -1410,20 +1539,10 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 		v = v.Elem()
 	}
 
-	// Strip self-described CBOR tag number.
-	for d.nextCBORType() == cborTypeTag {
-		off := d.off
-		_, _, tagNum := d.getHead()
-		if tagNum != tagNumSelfDescribedCBOR {
-			d.off = off
-			break
-		}
-	}
-
 	// Check validity of supported built-in tags.
 	off := d.off
 	for d.nextCBORType() == cborTypeTag {
-		_, _, tagNum := d.getHead()
+		_, _, tagNum := d.readHead()
 		if err := validBuiltinTag(tagNum, d.data[d.off]); err != nil {
 			d.skip()
 			return err
@@ -1454,12 +1573,23 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 				return err
 			}
 			if ok {
-				v.Set(reflect.ValueOf(tm))
+				*v.Addr().Interface().(*time.Time) = tm
 			}
 			return nil
 
 		case specialTypeUnmarshalerIface:
 			return d.parseToUnmarshaler(v)
+
+		case specialTypeUnexportedUnmarshalerIface:
+			return d.parseToUnexportedUnmarshaler(v)
+
+		case specialTypeJSONUnmarshalerIface:
+			// This special type implies that the type does not also implement
+			// cbor.Umarshaler.
+			if d.dm.jsonUnmarshalerTranscoder == nil {
+				break
+			}
+			return d.parseToJSONUnmarshaler(v)
 		}
 	}
 
@@ -1484,11 +1614,11 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 
 	switch t {
 	case cborTypePositiveInt:
-		_, _, val := d.getHead()
+		_, _, val := d.readHead()
 		return fillPositiveInt(t, val, v)
 
 	case cborTypeNegativeInt:
-		_, _, val := d.getHead()
+		_, _, val := d.readHead()
 		if val > math.MaxInt64 {
 			// CBOR negative integer overflows int64, use big.Int to store value.
 			bi := new(big.Int)
@@ -1497,7 +1627,7 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 			bi.Neg(bi)
 
 			if tInfo.nonPtrType == typeBigInt {
-				v.Set(reflect.ValueOf(*bi))
+				*v.Addr().Interface().(*big.Int) = *bi
 				return nil
 			}
 			return &UnmarshalTypeError{
@@ -1511,29 +1641,43 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 
 	case cborTypeByteString:
 		b, copied := d.parseByteString()
-		b, converted, err := d.applyByteStringTextConversion(b, v.Type())
-		if err != nil {
-			return err
+
+		if d.dm.byteStringToString == ByteStringToStringAllowedWithExpectedLaterEncoding ||
+			d.dm.byteStringExpectedFormat != ByteStringExpectedFormatNone {
+			cb, converted, err := d.applyByteStringTextConversion(b, v.Type())
+			if err != nil {
+				return err
+			}
+			b = cb
+			copied = copied || converted
 		}
-		copied = copied || converted
-		return fillByteString(t, b, !copied, v, d.dm.byteStringToString, d.dm.binaryUnmarshaler)
+
+		return fillByteString(t, b, !copied, v, tInfo, d.dm.byteStringToString, d.dm.binaryUnmarshaler, d.dm.textUnmarshaler)
 
 	case cborTypeTextString:
-		b, err := d.parseTextString()
-		if err != nil {
-			return err
+		b, isSmallText := d.tryParseSmallTextString()
+		if !isSmallText {
+			var err error
+			b, err = d.parseTextString()
+			if err != nil {
+				return err
+			}
 		}
-		return fillTextString(t, b, v)
+
+		if tryFillTextString(b, v, tInfo) {
+			return nil
+		}
+		return fillTextString(t, b, v, tInfo, d.dm.textUnmarshaler)
 
 	case cborTypePrimitives:
-		_, ai, val := d.getHead()
+		_, ai, val := d.readHead()
 		switch ai {
 		case additionalInformationAsFloat16:
-			f := float64(float16.Frombits(uint16(val)).Float32())
+			f := float64(float16.Frombits(uint16(val)).Float32()) //nolint:gosec
 			return fillFloat(t, f, v)
 
 		case additionalInformationAsFloat32:
-			f := float64(math.Float32frombits(uint32(val)))
+			f := float64(math.Float32frombits(uint32(val))) //nolint:gosec
 			return fillFloat(t, f, v)
 
 		case additionalInformationAsFloat64:
@@ -1541,13 +1685,6 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 			return fillFloat(t, f, v)
 
 		default: // ai <= 24
-			if d.dm.simpleValues.rejected[SimpleValue(val)] {
-				return &UnacceptableDataItemError{
-					CBORType: t.String(),
-					Message:  "simple value " + strconv.FormatInt(int64(val), 10) + " is not recognized",
-				}
-			}
-
 			switch ai {
 			case additionalInformationAsFalse,
 				additionalInformationAsTrue:
@@ -1563,7 +1700,7 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 		}
 
 	case cborTypeTag:
-		_, _, tagNum := d.getHead()
+		_, _, tagNum := d.readHead()
 		switch tagNum {
 		case tagNumUnsignedBignum:
 			// Bignum (tag 2) can be decoded to uint, int, float, slice, array, or big.Int.
@@ -1571,11 +1708,11 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 			bi := new(big.Int).SetBytes(b)
 
 			if tInfo.nonPtrType == typeBigInt {
-				v.Set(reflect.ValueOf(*bi))
+				*v.Addr().Interface().(*big.Int) = *bi
 				return nil
 			}
 			if tInfo.nonPtrKind == reflect.Slice || tInfo.nonPtrKind == reflect.Array {
-				return fillByteString(t, b, !copied, v, ByteStringToStringForbidden, d.dm.binaryUnmarshaler)
+				return fillByteString(t, b, !copied, v, tInfo, ByteStringToStringForbidden, d.dm.binaryUnmarshaler, d.dm.textUnmarshaler)
 			}
 			if bi.IsUint64() {
 				return fillPositiveInt(t, bi.Uint64(), v)
@@ -1594,11 +1731,11 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 			bi.Neg(bi)
 
 			if tInfo.nonPtrType == typeBigInt {
-				v.Set(reflect.ValueOf(*bi))
+				*v.Addr().Interface().(*big.Int) = *bi
 				return nil
 			}
 			if tInfo.nonPtrKind == reflect.Slice || tInfo.nonPtrKind == reflect.Array {
-				return fillByteString(t, b, !copied, v, ByteStringToStringForbidden, d.dm.binaryUnmarshaler)
+				return fillByteString(t, b, !copied, v, tInfo, ByteStringToStringForbidden, d.dm.binaryUnmarshaler, d.dm.textUnmarshaler)
 			}
 			if bi.IsInt64() {
 				return fillNegativeInt(t, bi.Int64(), v)
@@ -1613,30 +1750,30 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 			// If conversion for interoperability with text encodings is not configured,
 			// treat tags 21-23 as unregistered tags.
 			if d.dm.byteStringToString == ByteStringToStringAllowedWithExpectedLaterEncoding || d.dm.byteStringExpectedFormat != ByteStringExpectedFormatNone {
-				d.expectedLaterEncodingTags = append(d.expectedLaterEncodingTags, tagNum)
-				defer func() {
-					d.expectedLaterEncodingTags = d.expectedLaterEncodingTags[:len(d.expectedLaterEncodingTags)-1]
-				}()
+				return d.parseToValueWithExpectedLaterEncodingTag(v, tInfo, tagNum)
 			}
 		}
 
 		return d.parseToValue(v, tInfo)
 
 	case cborTypeArray:
-		if tInfo.nonPtrKind == reflect.Slice {
+		switch tInfo.nonPtrKind {
+		case reflect.Slice:
 			return d.parseArrayToSlice(v, tInfo)
-		} else if tInfo.nonPtrKind == reflect.Array {
+		case reflect.Array:
 			return d.parseArrayToArray(v, tInfo)
-		} else if tInfo.nonPtrKind == reflect.Struct {
+		case reflect.Struct:
 			return d.parseArrayToStruct(v, tInfo)
 		}
+
 		d.skip()
 		return &UnmarshalTypeError{CBORType: t.String(), GoType: tInfo.nonPtrType.String()}
 
 	case cborTypeMap:
-		if tInfo.nonPtrKind == reflect.Struct {
+		switch tInfo.nonPtrKind {
+		case reflect.Struct:
 			return d.parseMapToStruct(v, tInfo)
-		} else if tInfo.nonPtrKind == reflect.Map {
+		case reflect.Map:
 			return d.parseMapToMap(v, tInfo)
 		}
 		d.skip()
@@ -1660,7 +1797,7 @@ func (d *decoder) parseToTag(v reflect.Value) error {
 	}
 
 	// Unmarshal tag number
-	_, _, num := d.getHead()
+	_, _, num := d.readHead()
 
 	// Unmarshal tag content
 	content, err := d.parse(false)
@@ -1668,7 +1805,7 @@ func (d *decoder) parseToTag(v reflect.Value) error {
 		return err
 	}
 
-	v.Set(reflect.ValueOf(Tag{num, content}))
+	*v.Addr().Interface().(*Tag) = Tag{num, content}
 	return nil
 }
 
@@ -1680,7 +1817,7 @@ func (d *decoder) parseToTime() (time.Time, bool, error) {
 		if d.dm.timeTag == DecTagIgnored {
 			// Skip all enclosing tags
 			for t == cborTypeTag {
-				d.getHead()
+				d.readHead()
 				t = d.nextCBORType()
 			}
 			if d.nextCBORNil() {
@@ -1689,10 +1826,10 @@ func (d *decoder) parseToTime() (time.Time, bool, error) {
 			}
 		} else {
 			// Read tag number
-			_, _, tagNum := d.getHead()
+			_, _, tagNum := d.readHead()
 			if tagNum != 0 && tagNum != 1 {
-				d.skip() // skip tag content
-				return time.Time{}, false, errors.New("cbor: wrong tag number for time.Time, got " + strconv.Itoa(int(tagNum)) + ", expect 0 or 1")
+				d.skip()                                                                                                                            // skip tag content
+				return time.Time{}, false, errors.New("cbor: wrong tag number for time.Time, got " + strconv.Itoa(int(tagNum)) + ", expect 0 or 1") //nolint:gosec
 			}
 		}
 	} else {
@@ -1712,12 +1849,17 @@ func (d *decoder) parseToTime() (time.Time, bool, error) {
 			}
 			return t, true, nil
 		}
+		d.skip()
 		return time.Time{}, false, &UnmarshalTypeError{CBORType: t.String(), GoType: typeTime.String()}
 
 	case cborTypeTextString:
-		s, err := d.parseTextString()
-		if err != nil {
-			return time.Time{}, false, err
+		s, isSmallText := d.tryParseSmallTextString()
+		if !isSmallText {
+			var err error
+			s, err = d.parseTextString()
+			if err != nil {
+				return time.Time{}, false, err
+			}
 		}
 		t, err := time.Parse(time.RFC3339, string(s))
 		if err != nil {
@@ -1726,7 +1868,7 @@ func (d *decoder) parseToTime() (time.Time, bool, error) {
 		return t, true, nil
 
 	case cborTypePositiveInt:
-		_, _, val := d.getHead()
+		_, _, val := d.readHead()
 		if val > math.MaxInt64 {
 			return time.Time{}, false, &UnmarshalTypeError{
 				CBORType: t.String(),
@@ -1737,7 +1879,7 @@ func (d *decoder) parseToTime() (time.Time, bool, error) {
 		return time.Unix(int64(val), 0), true, nil
 
 	case cborTypeNegativeInt:
-		_, _, val := d.getHead()
+		_, _, val := d.readHead()
 		if val > math.MaxInt64 {
 			if val == math.MaxUint64 {
 				// Maximum absolute value representable by negative integer is 2^64,
@@ -1757,14 +1899,14 @@ func (d *decoder) parseToTime() (time.Time, bool, error) {
 		return time.Unix(int64(-1)^int64(val), 0), true, nil
 
 	case cborTypePrimitives:
-		_, ai, val := d.getHead()
+		_, ai, val := d.readHead()
 		var f float64
 		switch ai {
 		case additionalInformationAsFloat16:
-			f = float64(float16.Frombits(uint16(val)).Float32())
+			f = float64(float16.Frombits(uint16(val)).Float32()) //nolint:gosec
 
 		case additionalInformationAsFloat32:
-			f = float64(math.Float32frombits(uint32(val)))
+			f = float64(math.Float32frombits(uint32(val))) //nolint:gosec
 
 		case additionalInformationAsFloat64:
 			f = math.Float64frombits(val)
@@ -1778,9 +1920,17 @@ func (d *decoder) parseToTime() (time.Time, bool, error) {
 			return time.Time{}, true, nil
 		}
 		seconds, fractional := math.Modf(f)
+		if seconds >= math.MaxInt64 || seconds < math.MinInt64 {
+			return time.Time{}, false, &UnmarshalTypeError{
+				CBORType: t.String(),
+				GoType:   typeTime.String(),
+				errorMsg: fmt.Sprintf("%v overflows Go's int64", f),
+			}
+		}
 		return time.Unix(int64(seconds), int64(fractional*1e9)), true, nil
 
 	default:
+		d.skip()
 		return time.Time{}, false, &UnmarshalTypeError{CBORType: t.String(), GoType: typeTime.String()}
 	}
 }
@@ -1788,12 +1938,12 @@ func (d *decoder) parseToTime() (time.Time, bool, error) {
 // parseToUnmarshaler parses CBOR data to value implementing Unmarshaler interface.
 // It assumes data is well-formed, and does not perform bounds checking.
 func (d *decoder) parseToUnmarshaler(v reflect.Value) error {
-	if d.nextCBORNil() && v.Kind() == reflect.Ptr && v.IsNil() {
+	if d.nextCBORNil() && v.Kind() == reflect.Pointer && v.IsNil() {
 		d.skip()
 		return nil
 	}
 
-	if v.Kind() != reflect.Ptr && v.CanAddr() {
+	if v.Kind() != reflect.Pointer && v.CanAddr() {
 		v = v.Addr()
 	}
 	if u, ok := v.Interface().(Unmarshaler); ok {
@@ -1805,14 +1955,60 @@ func (d *decoder) parseToUnmarshaler(v reflect.Value) error {
 	return errors.New("cbor: failed to assert " + v.Type().String() + " as cbor.Unmarshaler")
 }
 
+// parseToUnexportedUnmarshaler parses CBOR data to value implementing unmarshaler interface.
+// It assumes data is well-formed, and does not perform bounds checking.
+func (d *decoder) parseToUnexportedUnmarshaler(v reflect.Value) error {
+	if d.nextCBORNil() && v.Kind() == reflect.Pointer && v.IsNil() {
+		d.skip()
+		return nil
+	}
+
+	if v.Kind() != reflect.Pointer && v.CanAddr() {
+		v = v.Addr()
+	}
+	if u, ok := v.Interface().(unmarshaler); ok {
+		start := d.off
+		d.skip()
+		return u.unmarshalCBOR(d.data[start:d.off])
+	}
+	d.skip()
+	return errors.New("cbor: failed to assert " + v.Type().String() + " as cbor.unmarshaler")
+}
+
+// parseToJSONUnmarshaler parses CBOR data to be transcoded to JSON and passed to the value's
+// implementation of the json.Unmarshaler interface. It assumes data is well-formed, and does not
+// perform bounds checking.
+func (d *decoder) parseToJSONUnmarshaler(v reflect.Value) error {
+	if d.nextCBORNil() && v.Kind() == reflect.Pointer && v.IsNil() {
+		d.skip()
+		return nil
+	}
+
+	if v.Kind() != reflect.Pointer && v.CanAddr() {
+		v = v.Addr()
+	}
+	if u, ok := v.Interface().(jsonUnmarshaler); ok {
+		start := d.off
+		d.skip()
+		e := getTranscodeBuffer()
+		defer putTranscodeBuffer(e)
+		if err := d.dm.jsonUnmarshalerTranscoder.Transcode(e, bytes.NewReader(d.data[start:d.off])); err != nil {
+			return &TranscodeError{err: err, rtype: v.Type(), sourceFormat: "cbor", targetFormat: "json"}
+		}
+		return u.UnmarshalJSON(e.Bytes())
+	}
+	d.skip()
+	return errors.New("cbor: failed to assert " + v.Type().String() + " as json.Unmarshaler")
+}
+
 // parse parses CBOR data and returns value in default Go type.
 // It assumes data is well-formed, and does not perform bounds checking.
-func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //nolint:gocyclo
+func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyclo
 	// Strip self-described CBOR tag number.
 	if skipSelfDescribedTag {
 		for d.nextCBORType() == cborTypeTag {
 			off := d.off
-			_, _, tagNum := d.getHead()
+			_, _, tagNum := d.readHead()
 			if tagNum != tagNumSelfDescribedCBOR {
 				d.off = off
 				break
@@ -1823,7 +2019,7 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 	// Check validity of supported built-in tags.
 	off := d.off
 	for d.nextCBORType() == cborTypeTag {
-		_, _, tagNum := d.getHead()
+		_, _, tagNum := d.readHead()
 		if err := validBuiltinTag(tagNum, d.data[d.off]); err != nil {
 			d.skip()
 			return nil, err
@@ -1834,7 +2030,7 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 	t := d.nextCBORType()
 	switch t {
 	case cborTypePositiveInt:
-		_, _, val := d.getHead()
+		_, _, val := d.readHead()
 
 		switch d.dm.intDec {
 		case IntDecConvertNone:
@@ -1844,7 +2040,7 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 			if val > math.MaxInt64 {
 				return nil, &UnmarshalTypeError{
 					CBORType: t.String(),
-					GoType:   reflect.TypeOf(int64(0)).String(),
+					GoType:   reflect.TypeFor[int64]().String(),
 					errorMsg: strconv.FormatUint(val, 10) + " overflows Go's int64",
 				}
 			}
@@ -1867,7 +2063,7 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 		}
 
 	case cborTypeNegativeInt:
-		_, _, val := d.getHead()
+		_, _, val := d.readHead()
 
 		if val > math.MaxInt64 {
 			// CBOR negative integer value overflows Go int64, use big.Int instead.
@@ -1878,7 +2074,7 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 			if d.dm.intDec == IntDecConvertSignedOrFail {
 				return nil, &UnmarshalTypeError{
 					CBORType: t.String(),
-					GoType:   reflect.TypeOf(int64(0)).String(),
+					GoType:   reflect.TypeFor[int64]().String(),
 					errorMsg: bi.String() + " overflows Go's int64",
 				}
 			}
@@ -1898,11 +2094,16 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 		if effectiveByteStringType == nil {
 			effectiveByteStringType = typeByteSlice
 		}
-		b, converted, err := d.applyByteStringTextConversion(b, effectiveByteStringType)
-		if err != nil {
-			return nil, err
+
+		if d.dm.byteStringToString == ByteStringToStringAllowedWithExpectedLaterEncoding ||
+			d.dm.byteStringExpectedFormat != ByteStringExpectedFormatNone {
+			cb, converted, err := d.applyByteStringTextConversion(b, effectiveByteStringType)
+			if err != nil {
+				return nil, err
+			}
+			b = cb
+			copied = copied || converted
 		}
-		copied = copied || converted
 
 		switch effectiveByteStringType {
 		case typeByteSlice:
@@ -1928,15 +2129,19 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 		}
 
 	case cborTypeTextString:
-		b, err := d.parseTextString()
-		if err != nil {
-			return nil, err
+		b, isSmallText := d.tryParseSmallTextString()
+		if !isSmallText {
+			var err error
+			b, err = d.parseTextString()
+			if err != nil {
+				return nil, err
+			}
 		}
 		return string(b), nil
 
 	case cborTypeTag:
 		tagOff := d.off
-		_, _, tagNum := d.getHead()
+		_, _, tagNum := d.readHead()
 		contentOff := d.off
 
 		switch tagNum {
@@ -2006,11 +2211,7 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 			// treat tags 21-23 as unregistered tags.
 			if d.dm.byteStringToString == ByteStringToStringAllowedWithExpectedLaterEncoding ||
 				d.dm.byteStringExpectedFormat != ByteStringExpectedFormatNone {
-				d.expectedLaterEncodingTags = append(d.expectedLaterEncodingTags, tagNum)
-				defer func() {
-					d.expectedLaterEncodingTags = d.expectedLaterEncodingTags[:len(d.expectedLaterEncodingTags)-1]
-				}()
-				return d.parse(false)
+				return d.parseWithExpectedLaterEncodingTag(tagNum)
 			}
 		}
 
@@ -2018,7 +2219,7 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 			// Parse to specified type if tag number is registered.
 			tagNums := []uint64{tagNum}
 			for d.nextCBORType() == cborTypeTag {
-				_, _, num := d.getHead()
+				_, _, num := d.readHead()
 				tagNums = append(tagNums, num)
 			}
 			registeredType := d.dm.tags.getTypeFromTagNum(tagNums)
@@ -2044,15 +2245,9 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 		return Tag{tagNum, content}, nil
 
 	case cborTypePrimitives:
-		_, ai, val := d.getHead()
-		if ai <= 24 && d.dm.simpleValues.rejected[SimpleValue(val)] {
-			return nil, &UnacceptableDataItemError{
-				CBORType: t.String(),
-				Message:  "simple value " + strconv.FormatInt(int64(val), 10) + " is not recognized",
-			}
-		}
+		_, ai, val := d.readHead()
 		if ai < 20 || ai == 24 {
-			return SimpleValue(val), nil
+			return SimpleValue(val), nil //nolint:gosec
 		}
 
 		switch ai {
@@ -2065,11 +2260,11 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 			return nil, nil
 
 		case additionalInformationAsFloat16:
-			f := float64(float16.Frombits(uint16(val)).Float32())
+			f := float64(float16.Frombits(uint16(val)).Float32()) //nolint:gosec
 			return f, nil
 
 		case additionalInformationAsFloat32:
-			f := float64(math.Float32frombits(uint32(val)))
+			f := float64(math.Float32frombits(uint32(val))) //nolint:gosec
 			return f, nil
 
 		case additionalInformationAsFloat64:
@@ -2095,23 +2290,39 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (interface{}, error) { //noli
 	return nil, nil
 }
 
+func (d *decoder) parseToValueWithExpectedLaterEncodingTag(v reflect.Value, tInfo *typeInfo, tagNum uint64) error {
+	d.expectedLaterEncodingTags = append(d.expectedLaterEncodingTags, tagNum)
+	defer func() {
+		d.expectedLaterEncodingTags = d.expectedLaterEncodingTags[:len(d.expectedLaterEncodingTags)-1]
+	}()
+	return d.parseToValue(v, tInfo)
+}
+
+func (d *decoder) parseWithExpectedLaterEncodingTag(tagNum uint64) (any, error) {
+	d.expectedLaterEncodingTags = append(d.expectedLaterEncodingTags, tagNum)
+	defer func() {
+		d.expectedLaterEncodingTags = d.expectedLaterEncodingTags[:len(d.expectedLaterEncodingTags)-1]
+	}()
+	return d.parse(false)
+}
+
 // parseByteString parses a CBOR encoded byte string. The returned byte slice
 // may be backed directly by the input. The second return value will be true if
 // and only if the slice is backed by a copy of the input. Callers are
 // responsible for making a copy if necessary.
 func (d *decoder) parseByteString() ([]byte, bool) {
-	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 	if !indefiniteLength {
-		b := d.data[d.off : d.off+int(val)]
-		d.off += int(val)
+		b := d.data[d.off : d.off+int(val)] //nolint:gosec
+		d.off += int(val)                   //nolint:gosec
 		return b, false
 	}
-	// Process indefinite length string chunks.
+	// Process indefinite-length string chunks.
 	b := []byte{}
 	for !d.foundBreak() {
-		_, _, val = d.getHead()
-		b = append(b, d.data[d.off:d.off+int(val)]...)
-		d.off += int(val)
+		_, _, val = d.readHead()
+		b = append(b, d.data[d.off:d.off+int(val)]...) //nolint:gosec
+		d.off += int(val)                              //nolint:gosec
 	}
 	return b, true
 }
@@ -2153,7 +2364,7 @@ func (d *decoder) applyByteStringTextConversion(
 		default:
 			// If this happens, there is a bug: the decoder has pushed an invalid
 			// "expected later encoding" tag to the stack.
-			panic(fmt.Sprintf("unrecognized expected later encoding tag: %d", d.expectedLaterEncodingTags))
+			panic(fmt.Sprintf("unrecognized expected later encoding tag: %d", d.expectedLaterEncodingTags[len(d.expectedLaterEncodingTags)-1]))
 		}
 
 	case reflect.Slice:
@@ -2194,25 +2405,44 @@ func (d *decoder) applyByteStringTextConversion(
 	return src, false, nil
 }
 
+func (d *decoder) tryParseSmallTextString() ([]byte, bool) {
+	// NOTE: this function is written to be inlinable.
+	ai := d.data[d.off] & additionalInformationMask
+	if ai > maxAdditionalInformationWithoutArgument {
+		return nil, false
+	}
+
+	b := d.data[d.off+1 : d.off+1+int(ai)]
+	if d.dm.utf8 == UTF8RejectInvalid {
+		for i := range b {
+			if b[i] >= utf8.RuneSelf {
+				return nil, false
+			}
+		}
+	}
+	d.off += 1 + int(ai)
+	return b, true
+}
+
 // parseTextString parses CBOR encoded text string.  It returns a byte slice
 // to prevent creating an extra copy of string.  Caller should wrap returned
 // byte slice as string when needed.
 func (d *decoder) parseTextString() ([]byte, error) {
-	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 	if !indefiniteLength {
-		b := d.data[d.off : d.off+int(val)]
-		d.off += int(val)
+		b := d.data[d.off : d.off+int(val)] //nolint:gosec
+		d.off += int(val)                   //nolint:gosec
 		if d.dm.utf8 == UTF8RejectInvalid && !utf8.Valid(b) {
 			return nil, &SemanticError{"cbor: invalid UTF-8 string"}
 		}
 		return b, nil
 	}
-	// Process indefinite length string chunks.
+	// Process indefinite-length string chunks.
 	b := []byte{}
 	for !d.foundBreak() {
-		_, _, val = d.getHead()
-		x := d.data[d.off : d.off+int(val)]
-		d.off += int(val)
+		_, _, val = d.readHead()
+		x := d.data[d.off : d.off+int(val)] //nolint:gosec
+		d.off += int(val)                   //nolint:gosec
 		if d.dm.utf8 == UTF8RejectInvalid && !utf8.Valid(x) {
 			for !d.foundBreak() {
 				d.skip() // Skip remaining chunk on error
@@ -2224,15 +2454,15 @@ func (d *decoder) parseTextString() ([]byte, error) {
 	return b, nil
 }
 
-func (d *decoder) parseArray() ([]interface{}, error) {
-	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+func (d *decoder) parseArray() ([]any, error) {
+	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 	hasSize := !indefiniteLength
-	count := int(val)
+	count := int(val) //nolint:gosec
 	if !hasSize {
-		count = d.numOfItemsUntilBreak() // peek ahead to get array size to preallocate slice for better performance
+		count = d.countItemsUntilBreak() // peek ahead to get array size to preallocate slice for better performance
 	}
-	v := make([]interface{}, count)
-	var e interface{}
+	v := make([]any, count)
+	var e any
 	var err, lastErr error
 	for i := 0; (hasSize && i < count) || (!hasSize && !d.foundBreak()); i++ {
 		if e, lastErr = d.parse(true); lastErr != nil {
@@ -2247,11 +2477,11 @@ func (d *decoder) parseArray() ([]interface{}, error) {
 }
 
 func (d *decoder) parseArrayToSlice(v reflect.Value, tInfo *typeInfo) error {
-	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 	hasSize := !indefiniteLength
-	count := int(val)
+	count := int(val) //nolint:gosec
 	if !hasSize {
-		count = d.numOfItemsUntilBreak() // peek ahead to get array size to preallocate slice for better performance
+		count = d.countItemsUntilBreak() // peek ahead to get array size to preallocate slice for better performance
 	}
 	if v.IsNil() || v.Cap() < count || count == 0 {
 		v.Set(reflect.MakeSlice(tInfo.nonPtrType, count, count))
@@ -2269,9 +2499,9 @@ func (d *decoder) parseArrayToSlice(v reflect.Value, tInfo *typeInfo) error {
 }
 
 func (d *decoder) parseArrayToArray(v reflect.Value, tInfo *typeInfo) error {
-	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 	hasSize := !indefiniteLength
-	count := int(val)
+	count := int(val) //nolint:gosec
 	gi := 0
 	vLen := v.Len()
 	var err error
@@ -2290,20 +2520,19 @@ func (d *decoder) parseArrayToArray(v reflect.Value, tInfo *typeInfo) error {
 	}
 	// Set remaining Go array elements to zero values.
 	if gi < vLen {
-		zeroV := reflect.Zero(tInfo.elemTypeInfo.typ)
 		for ; gi < vLen; gi++ {
-			v.Index(gi).Set(zeroV)
+			v.Index(gi).SetZero()
 		}
 	}
 	return err
 }
 
-func (d *decoder) parseMap() (interface{}, error) {
-	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+func (d *decoder) parseMap() (any, error) {
+	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 	hasSize := !indefiniteLength
-	count := int(val)
-	m := make(map[interface{}]interface{})
-	var k, e interface{}
+	count := int(val) //nolint:gosec
+	m := make(map[any]any)
+	var k, e any
 	var err, lastErr error
 	keyCount := 0
 	for i := 0; (hasSize && i < count) || (!hasSize && !d.foundBreak()); i++ {
@@ -2364,9 +2593,9 @@ func (d *decoder) parseMap() (interface{}, error) {
 }
 
 func (d *decoder) parseMapToMap(v reflect.Value, tInfo *typeInfo) error { //nolint:gocyclo
-	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 	hasSize := !indefiniteLength
-	count := int(val)
+	count := int(val) //nolint:gosec
 	if v.IsNil() {
 		mapsize := count
 		if !hasSize {
@@ -2375,17 +2604,16 @@ func (d *decoder) parseMapToMap(v reflect.Value, tInfo *typeInfo) error { //noli
 		v.Set(reflect.MakeMapWithSize(tInfo.nonPtrType, mapsize))
 	}
 	keyType, eleType := tInfo.keyTypeInfo.typ, tInfo.elemTypeInfo.typ
-	reuseKey, reuseEle := isImmutableKind(tInfo.keyTypeInfo.kind), isImmutableKind(tInfo.elemTypeInfo.kind)
-	var keyValue, eleValue, zeroKeyValue, zeroEleValue reflect.Value
-	keyIsInterfaceType := keyType == typeIntf // If key type is interface{}, need to check if key value is hashable.
+	var keyValue, eleValue reflect.Value
+	keyIsStringType := tInfo.keyTypeInfo.typeIsString
 	var err, lastErr error
 	keyCount := v.Len()
-	var existingKeys map[interface{}]bool // Store existing map keys, used for detecting duplicate map key.
+	var existingKeys map[any]bool // Store existing map keys, used for detecting duplicate map key.
 	if d.dm.dupMapKey == DupMapKeyEnforcedAPF {
-		existingKeys = make(map[interface{}]bool, keyCount)
+		existingKeys = make(map[any]bool, keyCount)
 		if keyCount > 0 {
 			vKeys := v.MapKeys()
-			for i := 0; i < len(vKeys); i++ {
+			for i := range vKeys {
 				existingKeys[vKeys[i].Interface()] = true
 			}
 		}
@@ -2394,37 +2622,52 @@ func (d *decoder) parseMapToMap(v reflect.Value, tInfo *typeInfo) error { //noli
 		// Parse CBOR map key.
 		if !keyValue.IsValid() {
 			keyValue = reflect.New(keyType).Elem()
-		} else if !reuseKey {
-			if !zeroKeyValue.IsValid() {
-				zeroKeyValue = reflect.Zero(keyType)
-			}
-			keyValue.Set(zeroKeyValue)
+		} else {
+			keyValue.SetZero()
 		}
-		if lastErr = d.parseToValue(keyValue, tInfo.keyTypeInfo); lastErr != nil {
-			if err == nil {
-				err = lastErr
+
+		// Fast path to parse cbor text string and assign to go string value.
+		keyDone := false
+		if keyIsStringType && d.nextCBORType() == cborTypeTextString {
+			if b, ok := d.tryParseSmallTextString(); ok {
+				keyValue.SetString(string(b))
+				keyDone = true
 			}
-			d.skip()
-			continue
+		}
+
+		if !keyDone {
+			if lastErr = d.parseToValue(keyValue, tInfo.keyTypeInfo); lastErr != nil {
+				if err == nil {
+					err = lastErr
+				}
+				d.skip()
+				continue
+			}
 		}
 
 		// Detect if CBOR map key can be used as Go map key.
-		if keyIsInterfaceType && keyValue.Elem().IsValid() {
-			if !isHashableValue(keyValue.Elem()) {
-				var converted bool
-				if d.dm.mapKeyByteString == MapKeyByteStringAllowed {
-					var k interface{}
-					k, converted = convertByteSliceToByteString(keyValue.Elem().Interface())
-					if converted {
-						keyValue.Set(reflect.ValueOf(k))
+		if tInfo.keyNeedsHashableValueCheck {
+			containedKeyValue := keyValue
+			if keyValue.Kind() == reflect.Interface {
+				containedKeyValue = keyValue.Elem()
+			}
+			if containedKeyValue.IsValid() {
+				if !isHashableValue(containedKeyValue) {
+					var converted bool
+					if d.dm.mapKeyByteString == MapKeyByteStringAllowed {
+						var k any
+						k, converted = convertByteSliceToByteString(containedKeyValue.Interface())
+						if converted {
+							keyValue.Set(reflect.ValueOf(k))
+						}
 					}
-				}
-				if !converted {
-					if err == nil {
-						err = &InvalidMapKeyTypeError{keyValue.Elem().Type().String()}
+					if !converted {
+						if err == nil {
+							err = &InvalidMapKeyTypeError{containedKeyValue.Type().String()}
+						}
+						d.skip()
+						continue
 					}
-					d.skip()
-					continue
 				}
 			}
 		}
@@ -2432,11 +2675,8 @@ func (d *decoder) parseMapToMap(v reflect.Value, tInfo *typeInfo) error { //noli
 		// Parse CBOR map value.
 		if !eleValue.IsValid() {
 			eleValue = reflect.New(eleType).Elem()
-		} else if !reuseEle {
-			if !zeroEleValue.IsValid() {
-				zeroEleValue = reflect.Zero(eleType)
-			}
-			eleValue.Set(zeroEleValue)
+		} else {
+			eleValue.SetZero()
 		}
 		if lastErr := d.parseToValue(eleValue, tInfo.elemTypeInfo); lastErr != nil {
 			if err == nil {
@@ -2473,9 +2713,10 @@ func (d *decoder) parseMapToMap(v reflect.Value, tInfo *typeInfo) error { //noli
 }
 
 func (d *decoder) parseArrayToStruct(v reflect.Value, tInfo *typeInfo) error {
-	structType := getDecodingStructType(tInfo.nonPtrType)
-	if structType.err != nil {
-		return structType.err
+	structType, structTypeErr := getDecodingStructType(tInfo.nonPtrType)
+	if structTypeErr != nil {
+		d.skip()
+		return structTypeErr
 	}
 
 	if !structType.toArray {
@@ -2489,11 +2730,11 @@ func (d *decoder) parseArrayToStruct(v reflect.Value, tInfo *typeInfo) error {
 	}
 
 	start := d.off
-	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 	hasSize := !indefiniteLength
-	count := int(val)
+	count := int(val) //nolint:gosec
 	if !hasSize {
-		count = d.numOfItemsUntilBreak() // peek ahead to get array size
+		count = d.countItemsUntilBreak() // peek ahead to get array size
 	}
 	if count != len(structType.fields) {
 		d.off = start
@@ -2544,11 +2785,73 @@ func (d *decoder) parseArrayToStruct(v reflect.Value, tInfo *typeInfo) error {
 	return err
 }
 
-// parseMapToStruct needs to be fast so gocyclo can be ignored for now.
+// skipMapEntriesFromIndex skips remaining map entries starting from index i.
+func (d *decoder) skipMapEntriesFromIndex(i, count int, hasSize bool) {
+	for ; (hasSize && i < count) || (!hasSize && !d.foundBreak()); i++ {
+		d.skip()
+		d.skip()
+	}
+}
+
+// skipMapForDupKey skips the current map value and all remaining map entries,
+// then returns a DupMapKeyError for the given key at map index i.
+func (d *decoder) skipMapForDupKey(dupKey any, i, count int, hasSize bool) error {
+	// Skip the value of the duplicate key.
+	d.skip()
+	// Skip all remaining map entries.
+	d.skipMapEntriesFromIndex(i+1, count, hasSize)
+	return &DupMapKeyError{dupKey, i}
+}
+
+// skipMapForUnknownField skips the current map value and all remaining map entries,
+// then returns a UnknownFieldError for the given key at map index i.
+func (d *decoder) skipMapForUnknownField(i, count int, hasSize bool) error {
+	// Skip the value of the unknown key.
+	d.skip()
+	// Skip all remaining map entries.
+	d.skipMapEntriesFromIndex(i+1, count, hasSize)
+	return &UnknownFieldError{i}
+}
+
+// decodeToStructField decodes the next CBOR value into the struct field f in v.
+// If the field cannot be resolved, the CBOR value is skipped.
+func (d *decoder) decodeToStructField(v reflect.Value, f *decodingField, tInfo *typeInfo) error {
+	var fv reflect.Value
+
+	if len(f.idx) == 1 {
+		fv = v.Field(f.idx[0])
+	} else {
+		var err error
+		fv, err = getFieldValue(v, f.idx, func(v reflect.Value) (reflect.Value, error) {
+			// Return a new value for embedded field null pointer to point to, or return error.
+			if !v.CanSet() {
+				return reflect.Value{}, errors.New("cbor: cannot set embedded pointer to unexported struct: " + v.Type().String())
+			}
+			v.Set(reflect.New(v.Type().Elem()))
+			return v, nil
+		})
+		if !fv.IsValid() {
+			d.skip()
+			return err
+		}
+	}
+
+	err := d.parseToValue(fv, f.typInfo)
+	if err != nil {
+		if typeError, ok := err.(*UnmarshalTypeError); ok {
+			typeError.StructFieldName = tInfo.nonPtrType.String() + "." + f.name
+		}
+		return err
+	}
+
+	return nil
+}
+
 func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //nolint:gocyclo
-	structType := getDecodingStructType(tInfo.nonPtrType)
-	if structType.err != nil {
-		return structType.err
+	structType, structTypeErr := getDecodingStructType(tInfo.nonPtrType)
+	if structTypeErr != nil {
+		d.skip()
+		return structTypeErr
 	}
 
 	if structType.toArray {
@@ -2561,14 +2864,12 @@ func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //n
 		}
 	}
 
-	var err, lastErr error
-
 	// Get CBOR map size
-	_, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 	hasSize := !indefiniteLength
-	count := int(val)
+	count := int(val) //nolint:gosec
 
-	// Keeps track of matched struct fields
+	// Keep track of matched struct fields to detect duplicate map keys.
 	var foundFldIdx []bool
 	{
 		const maxStackFields = 128
@@ -2582,106 +2883,91 @@ func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //n
 		}
 	}
 
-	// Keeps track of CBOR map keys to detect duplicate map key
-	keyCount := 0
-	var mapKeys map[interface{}]struct{}
+	// Keep track of unmatched CBOR map keys to detect duplicate map keys.
+	var unmatchedMapKeys map[any]struct{}
 
-	errOnUnknownField := (d.dm.extraReturnErrors & ExtraDecErrorUnknownField) > 0
+	var err error
 
-MapEntryLoop:
-	for j := 0; (hasSize && j < count) || (!hasSize && !d.foundBreak()); j++ {
-		var f *field
+	caseInsensitive := d.dm.fieldNameMatching == FieldNameMatchingPreferCaseSensitive
 
-		// If duplicate field detection is enabled and the key at index j did not match any
-		// field, k will hold the map key.
-		var k interface{}
-
+	for i := 0; (hasSize && i < count) || (!hasSize && !d.foundBreak()); i++ {
 		t := d.nextCBORType()
-		if t == cborTypeTextString || (t == cborTypeByteString && d.dm.fieldNameByteString == FieldNameByteStringAllowed) {
+
+		// Reclassify disallowed byte string keys so they fall to the default case.
+		// keyType is only used for branch control.
+		keyType := t
+		if t == cborTypeByteString && d.dm.fieldNameByteString != FieldNameByteStringAllowed {
+			keyType = 0xff
+		}
+
+		switch keyType {
+		case cborTypeTextString, cborTypeByteString:
 			var keyBytes []byte
 			if t == cborTypeTextString {
-				keyBytes, lastErr = d.parseTextString()
-				if lastErr != nil {
-					if err == nil {
-						err = lastErr
+				var isSmallText bool
+				keyBytes, isSmallText = d.tryParseSmallTextString()
+				if !isSmallText {
+					var parseErr error
+					keyBytes, parseErr = d.parseTextString()
+					if parseErr != nil {
+						if err == nil {
+							err = parseErr
+						}
+						d.skip() // Skip value
+						continue
 					}
-					d.skip() // skip value
-					continue
 				}
 			} else { // cborTypeByteString
 				keyBytes, _ = d.parseByteString()
 			}
 
-			// Check for exact match on field name.
-			if i, ok := structType.fieldIndicesByName[string(keyBytes)]; ok {
-				fld := structType.fields[i]
+			// Find matching struct field (exact match, then case-insensitive fallback).
+			if fldIdx, ok := findStructFieldByKey(structType, keyBytes, caseInsensitive); ok {
+				fld := structType.fields[fldIdx]
 
-				if !foundFldIdx[i] {
-					f = fld
-					foundFldIdx[i] = true
-				} else if d.dm.dupMapKey == DupMapKeyEnforcedAPF {
-					err = &DupMapKeyError{fld.name, j}
-					d.skip() // skip value
-					j++
-					// skip the rest of the map
-					for ; (hasSize && j < count) || (!hasSize && !d.foundBreak()); j++ {
-						d.skip()
-						d.skip()
+				switch checkDupField(d.dm, foundFldIdx, fldIdx) {
+				case mapActionParseValueAndContinue:
+					if fieldErr := d.decodeToStructField(v, fld, tInfo); fieldErr != nil && err == nil {
+						err = fieldErr
 					}
-					return err
-				} else {
-					// discard repeated match
+					continue
+				case mapActionSkipAllAndReturnError:
+					return d.skipMapForDupKey(string(keyBytes), i, count, hasSize)
+				case mapActionSkipValueAndContinue:
 					d.skip()
-					continue MapEntryLoop
+					continue
 				}
 			}
 
-			// Find field with case-insensitive match
-			if f == nil && d.dm.fieldNameMatching == FieldNameMatchingPreferCaseSensitive {
-				keyLen := len(keyBytes)
-				keyString := string(keyBytes)
-				for i := 0; i < len(structType.fields); i++ {
-					fld := structType.fields[i]
-					if len(fld.name) == keyLen && strings.EqualFold(fld.name, keyString) {
-						if !foundFldIdx[i] {
-							f = fld
-							foundFldIdx[i] = true
-						} else if d.dm.dupMapKey == DupMapKeyEnforcedAPF {
-							err = &DupMapKeyError{keyString, j}
-							d.skip() // skip value
-							j++
-							// skip the rest of the map
-							for ; (hasSize && j < count) || (!hasSize && !d.foundBreak()); j++ {
-								d.skip()
-								d.skip()
-							}
-							return err
-						} else {
-							// discard repeated match
-							d.skip()
-							continue MapEntryLoop
-						}
-						break
-					}
-				}
+			// No matching struct field found.
+			if unmatchedErr := handleUnmatchedMapEntry(d, string(keyBytes), i, count, hasSize, &unmatchedMapKeys); unmatchedErr != nil {
+				return unmatchedErr
 			}
 
-			if d.dm.dupMapKey == DupMapKeyEnforcedAPF && f == nil {
-				k = string(keyBytes)
-			}
-		} else if t <= cborTypeNegativeInt { // uint/int
+		case cborTypePositiveInt, cborTypeNegativeInt:
 			var nameAsInt int64
 
 			if t == cborTypePositiveInt {
-				_, _, val := d.getHead()
-				nameAsInt = int64(val)
-			} else {
-				_, _, val := d.getHead()
+				_, _, val := d.readHead()
 				if val > math.MaxInt64 {
 					if err == nil {
 						err = &UnmarshalTypeError{
 							CBORType: t.String(),
-							GoType:   reflect.TypeOf(int64(0)).String(),
+							GoType:   reflect.TypeFor[int64]().String(),
+							errorMsg: strconv.FormatUint(val, 10) + " overflows Go's int64",
+						}
+					}
+					d.skip() // skip value
+					continue
+				}
+				nameAsInt = int64(val)
+			} else {
+				_, _, val := d.readHead()
+				if val > math.MaxInt64 {
+					if err == nil {
+						err = &UnmarshalTypeError{
+							CBORType: t.String(),
+							GoType:   reflect.TypeFor[int64]().String(),
 							errorMsg: "-1-" + strconv.FormatUint(val, 10) + " overflows Go's int64",
 						}
 					}
@@ -2691,134 +2977,64 @@ MapEntryLoop:
 				nameAsInt = int64(-1) ^ int64(val)
 			}
 
-			// Find field
-			for i := 0; i < len(structType.fields); i++ {
-				fld := structType.fields[i]
-				if fld.keyAsInt && fld.nameAsInt == nameAsInt {
-					if !foundFldIdx[i] {
-						f = fld
-						foundFldIdx[i] = true
-					} else if d.dm.dupMapKey == DupMapKeyEnforcedAPF {
-						err = &DupMapKeyError{nameAsInt, j}
-						d.skip() // skip value
-						j++
-						// skip the rest of the map
-						for ; (hasSize && j < count) || (!hasSize && !d.foundBreak()); j++ {
-							d.skip()
-							d.skip()
-						}
-						return err
-					} else {
-						// discard repeated match
-						d.skip()
-						continue MapEntryLoop
+			// Find field by integer key
+			if fldIdx, ok := structType.fieldIndicesByIntKey[nameAsInt]; ok {
+				fld := structType.fields[fldIdx]
+
+				switch checkDupField(d.dm, foundFldIdx, fldIdx) {
+				case mapActionParseValueAndContinue:
+					if fieldErr := d.decodeToStructField(v, fld, tInfo); fieldErr != nil && err == nil {
+						err = fieldErr
 					}
-					break
+					continue
+				case mapActionSkipAllAndReturnError:
+					return d.skipMapForDupKey(nameAsInt, i, count, hasSize)
+				case mapActionSkipValueAndContinue:
+					d.skip()
+					continue
 				}
 			}
 
-			if d.dm.dupMapKey == DupMapKeyEnforcedAPF && f == nil {
-				k = nameAsInt
+			// No matching struct field found.
+			if unmatchedErr := handleUnmatchedMapEntry(d, nameAsInt, i, count, hasSize, &unmatchedMapKeys); unmatchedErr != nil {
+				return unmatchedErr
 			}
-		} else {
+
+		default:
+			// CBOR map keys that can't be matched to any struct field.
+
 			if err == nil {
 				err = &UnmarshalTypeError{
 					CBORType: t.String(),
-					GoType:   reflect.TypeOf("").String(),
+					GoType:   reflect.TypeFor[string]().String(),
 					errorMsg: "map key is of type " + t.String() + " and cannot be used to match struct field name",
 				}
 			}
+
+			var otherKey any
 			if d.dm.dupMapKey == DupMapKeyEnforcedAPF {
 				// parse key
-				k, lastErr = d.parse(true)
-				if lastErr != nil {
+				var parseErr error
+				otherKey, parseErr = d.parse(true)
+				if parseErr != nil {
 					d.skip() // skip value
 					continue
 				}
 				// Detect if CBOR map key can be used as Go map key.
-				if !isHashableValue(reflect.ValueOf(k)) {
+				if !isHashableValue(reflect.ValueOf(otherKey)) {
 					d.skip() // skip value
 					continue
 				}
 			} else {
 				d.skip() // skip key
 			}
-		}
 
-		if f == nil {
-			if errOnUnknownField {
-				err = &UnknownFieldError{j}
-				d.skip() // Skip value
-				j++
-				// skip the rest of the map
-				for ; (hasSize && j < count) || (!hasSize && !d.foundBreak()); j++ {
-					d.skip()
-					d.skip()
-				}
-				return err
-			}
-
-			// Two map keys that match the same struct field are immediately considered
-			// duplicates. This check detects duplicates between two map keys that do
-			// not match a struct field. If unknown field errors are enabled, then this
-			// check is never reached.
-			if d.dm.dupMapKey == DupMapKeyEnforcedAPF {
-				if mapKeys == nil {
-					mapKeys = make(map[interface{}]struct{}, 1)
-				}
-				mapKeys[k] = struct{}{}
-				newKeyCount := len(mapKeys)
-				if newKeyCount == keyCount {
-					err = &DupMapKeyError{k, j}
-					d.skip() // skip value
-					j++
-					// skip the rest of the map
-					for ; (hasSize && j < count) || (!hasSize && !d.foundBreak()); j++ {
-						d.skip()
-						d.skip()
-					}
-					return err
-				}
-				keyCount = newKeyCount
-			}
-
-			d.skip() // Skip value
-			continue
-		}
-
-		// Get field value by index
-		var fv reflect.Value
-		if len(f.idx) == 1 {
-			fv = v.Field(f.idx[0])
-		} else {
-			fv, lastErr = getFieldValue(v, f.idx, func(v reflect.Value) (reflect.Value, error) {
-				// Return a new value for embedded field null pointer to point to, or return error.
-				if !v.CanSet() {
-					return reflect.Value{}, errors.New("cbor: cannot set embedded pointer to unexported struct: " + v.Type().String())
-				}
-				v.Set(reflect.New(v.Type().Elem()))
-				return v, nil
-			})
-			if lastErr != nil && err == nil {
-				err = lastErr
-			}
-			if !fv.IsValid() {
-				d.skip()
-				continue
-			}
-		}
-
-		if lastErr = d.parseToValue(fv, f.typInfo); lastErr != nil {
-			if err == nil {
-				if typeError, ok := lastErr.(*UnmarshalTypeError); ok {
-					typeError.StructFieldName = tInfo.nonPtrType.String() + "." + f.name
-					err = typeError
-				} else {
-					err = lastErr
-				}
+			if unmatchedErr := handleUnmatchedMapEntry(d, otherKey, i, count, hasSize, &unmatchedMapKeys); unmatchedErr != nil {
+				return unmatchedErr
 			}
 		}
 	}
+
 	return err
 }
 
@@ -2828,7 +3044,7 @@ func (d *decoder) validRegisteredTagNums(registeredTag *tagItem) error {
 	// Scan until next cbor data is tag content.
 	tagNums := make([]uint64, 0, 1)
 	for d.nextCBORType() == cborTypeTag {
-		_, _, val := d.getHead()
+		_, _, val := d.readHead()
 		tagNums = append(tagNums, val)
 	}
 
@@ -2848,7 +3064,7 @@ func (d *decoder) getRegisteredTagItem(vt reflect.Type) *tagItem {
 // skip moves data offset to the next item.  skip assumes data is well-formed,
 // and does not perform bounds checking.
 func (d *decoder) skip() {
-	t, _, val, indefiniteLength := d.getHeadWithIndefiniteLengthFlag()
+	t, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
 
 	if indefiniteLength {
 		switch t {
@@ -2865,15 +3081,15 @@ func (d *decoder) skip() {
 
 	switch t {
 	case cborTypeByteString, cborTypeTextString:
-		d.off += int(val)
+		d.off += int(val) //nolint:gosec
 
 	case cborTypeArray:
-		for i := 0; i < int(val); i++ {
+		for range int(val) { //nolint:gosec
 			d.skip()
 		}
 
 	case cborTypeMap:
-		for i := 0; i < int(val)*2; i++ {
+		for range int(val) * 2 { //nolint:gosec
 			d.skip()
 		}
 
@@ -2882,19 +3098,19 @@ func (d *decoder) skip() {
 	}
 }
 
-func (d *decoder) getHeadWithIndefiniteLengthFlag() (
+func (d *decoder) readHeadWithIndefiniteLengthFlag() (
 	t cborType,
 	ai byte,
 	val uint64,
 	indefiniteLength bool,
 ) {
-	t, ai, val = d.getHead()
+	t, ai, val = d.readHead()
 	indefiniteLength = additionalInformation(ai).isIndefiniteLength()
 	return
 }
 
-// getHead assumes data is well-formed, and does not perform bounds checking.
-func (d *decoder) getHead() (t cborType, ai byte, val uint64) {
+// readHead assumes data is well-formed, and does not perform bounds checking.
+func (d *decoder) readHead() (t cborType, ai byte, val uint64) {
 	t, ai = parseInitialByte(d.data[d.off])
 	val = uint64(ai)
 	d.off++
@@ -2932,7 +3148,7 @@ func (d *decoder) getHead() (t cborType, ai byte, val uint64) {
 	return
 }
 
-func (d *decoder) numOfItemsUntilBreak() int {
+func (d *decoder) countItemsUntilBreak() int {
 	savedOff := d.off
 	i := 0
 	for !d.foundBreak() {
@@ -2968,20 +3184,25 @@ func (d *decoder) nextCBORNil() bool {
 	return d.data[d.off] == 0xf6 || d.data[d.off] == 0xf7
 }
 
+type jsonUnmarshaler interface{ UnmarshalJSON([]byte) error }
+
 var (
-	typeIntf              = reflect.TypeOf([]interface{}(nil)).Elem()
-	typeTime              = reflect.TypeOf(time.Time{})
-	typeBigInt            = reflect.TypeOf(big.Int{})
-	typeUnmarshaler       = reflect.TypeOf((*Unmarshaler)(nil)).Elem()
-	typeBinaryUnmarshaler = reflect.TypeOf((*encoding.BinaryUnmarshaler)(nil)).Elem()
-	typeString            = reflect.TypeOf("")
-	typeByteSlice         = reflect.TypeOf([]byte(nil))
+	typeTime                  = reflect.TypeFor[time.Time]()
+	typeBigInt                = reflect.TypeFor[big.Int]()
+	typeUnmarshaler           = reflect.TypeFor[Unmarshaler]()
+	typeUnexportedUnmarshaler = reflect.TypeFor[unmarshaler]()
+	typeBinaryUnmarshaler     = reflect.TypeFor[encoding.BinaryUnmarshaler]()
+	typeTextUnmarshaler       = reflect.TypeFor[encoding.TextUnmarshaler]()
+	typeJSONUnmarshaler       = reflect.TypeFor[jsonUnmarshaler]()
+	typeString                = reflect.TypeFor[string]()
+	typeByteSlice             = reflect.TypeFor[[]byte]()
+	typeByte                  = reflect.TypeFor[byte]()
 )
 
 func fillNil(_ cborType, v reflect.Value) error {
 	switch v.Kind() {
-	case reflect.Slice, reflect.Map, reflect.Interface, reflect.Ptr:
-		v.Set(reflect.Zero(v.Type()))
+	case reflect.Slice, reflect.Map, reflect.Interface, reflect.Pointer:
+		v.SetZero()
 		return nil
 	}
 	return nil
@@ -3026,7 +3247,7 @@ func fillPositiveInt(t cborType, val uint64, v reflect.Value) error {
 
 	if v.Type() == typeBigInt {
 		i := new(big.Int).SetUint64(val)
-		v.Set(reflect.ValueOf(*i))
+		*v.Addr().Interface().(*big.Int) = *i
 		return nil
 	}
 	return &UnmarshalTypeError{CBORType: t.String(), GoType: v.Type().String()}
@@ -3052,7 +3273,7 @@ func fillNegativeInt(t cborType, val int64, v reflect.Value) error {
 	}
 	if v.Type() == typeBigInt {
 		i := new(big.Int).SetInt64(val)
-		v.Set(reflect.ValueOf(*i))
+		*v.Addr().Interface().(*big.Int) = *i
 		return nil
 	}
 	return &UnmarshalTypeError{CBORType: t.String(), GoType: v.Type().String()}
@@ -3082,8 +3303,8 @@ func fillFloat(t cborType, val float64, v reflect.Value) error {
 	return &UnmarshalTypeError{CBORType: t.String(), GoType: v.Type().String()}
 }
 
-func fillByteString(t cborType, val []byte, shared bool, v reflect.Value, bsts ByteStringToStringMode, bum BinaryUnmarshalerMode) error {
-	if bum == BinaryUnmarshalerByteString && reflect.PtrTo(v.Type()).Implements(typeBinaryUnmarshaler) {
+func fillByteString(t cborType, val []byte, shared bool, v reflect.Value, tInfo *typeInfo, bsts ByteStringToStringMode, bum BinaryUnmarshalerMode, tum TextUnmarshalerMode) error {
+	if bum == BinaryUnmarshalerByteString && tInfo.implBinaryUnmarshaler {
 		if v.CanAddr() {
 			v = v.Addr()
 			if u, ok := v.Interface().(encoding.BinaryUnmarshaler); ok {
@@ -3095,11 +3316,28 @@ func fillByteString(t cborType, val []byte, shared bool, v reflect.Value, bsts B
 		}
 		return errors.New("cbor: cannot set new value for " + v.Type().String())
 	}
-	if bsts != ByteStringToStringForbidden && v.Kind() == reflect.String {
-		v.SetString(string(val))
-		return nil
+	if bsts != ByteStringToStringForbidden {
+		if tum == TextUnmarshalerTextString && tInfo.implTextUnmarshaler {
+			if v.CanAddr() {
+				v = v.Addr()
+				if u, ok := v.Interface().(encoding.TextUnmarshaler); ok {
+					// The contract of TextUnmarshaler forbids retaining the input
+					// bytes, so no copying is required even if val is shared.
+					if err := u.UnmarshalText(val); err != nil {
+						return fmt.Errorf("cbor: cannot unmarshal text for %s: %w", v.Type(), err)
+					}
+					return nil
+				}
+			}
+			return errors.New("cbor: cannot set new value for " + v.Type().String())
+		}
+
+		if v.Kind() == reflect.String {
+			v.SetString(string(val))
+			return nil
+		}
 	}
-	if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
+	if v.Kind() == reflect.Slice && tInfo.elemIsUint8 {
 		src := val
 		if shared {
 			// SetBytes shares the underlying bytes of the source slice.
@@ -3109,7 +3347,7 @@ func fillByteString(t cborType, val []byte, shared bool, v reflect.Value, bsts B
 		v.SetBytes(src)
 		return nil
 	}
-	if v.Kind() == reflect.Array && v.Type().Elem().Kind() == reflect.Uint8 {
+	if v.Kind() == reflect.Array && tInfo.elemIsUint8 {
 		vLen := v.Len()
 		i := 0
 		for ; i < vLen && i < len(val); i++ {
@@ -3117,9 +3355,8 @@ func fillByteString(t cborType, val []byte, shared bool, v reflect.Value, bsts B
 		}
 		// Set remaining Go array elements to zero values.
 		if i < vLen {
-			zeroV := reflect.Zero(reflect.TypeOf(byte(0)))
 			for ; i < vLen; i++ {
-				v.Index(i).Set(zeroV)
+				v.Index(i).SetZero()
 			}
 		}
 		return nil
@@ -3127,26 +3364,38 @@ func fillByteString(t cborType, val []byte, shared bool, v reflect.Value, bsts B
 	return &UnmarshalTypeError{CBORType: t.String(), GoType: v.Type().String()}
 }
 
-func fillTextString(t cborType, val []byte, v reflect.Value) error {
+func tryFillTextString(val []byte, v reflect.Value, tInfo *typeInfo) bool {
+	// NOTE: this function is written to be inlinable.
+	if tInfo.nonPtrTypeIsString {
+		v.SetString(string(val))
+		return true
+	}
+	return false
+}
+
+func fillTextString(t cborType, val []byte, v reflect.Value, tInfo *typeInfo, tum TextUnmarshalerMode) error {
+	// Check if the value implements TextUnmarshaler and the mode allows it
+	if tum == TextUnmarshalerTextString && tInfo.implTextUnmarshaler {
+		if v.CanAddr() {
+			v = v.Addr()
+			if u, ok := v.Interface().(encoding.TextUnmarshaler); ok {
+				// The contract of TextUnmarshaler forbids retaining the input
+				// bytes, so no copying is required even if val is shared.
+				if err := u.UnmarshalText(val); err != nil {
+					return fmt.Errorf("cbor: cannot unmarshal text for %s: %w", v.Type(), err)
+				}
+				return nil
+			}
+		}
+		return errors.New("cbor: cannot set new value for " + v.Type().String())
+	}
+
 	if v.Kind() == reflect.String {
 		v.SetString(string(val))
 		return nil
 	}
+
 	return &UnmarshalTypeError{CBORType: t.String(), GoType: v.Type().String()}
-}
-
-func isImmutableKind(k reflect.Kind) bool {
-	switch k {
-	case reflect.Bool,
-		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-		reflect.Float32, reflect.Float64,
-		reflect.String:
-		return true
-
-	default:
-		return false
-	}
 }
 
 func isHashableValue(rv reflect.Value) bool {
@@ -3154,15 +3403,40 @@ func isHashableValue(rv reflect.Value) bool {
 	case reflect.Slice, reflect.Map, reflect.Func:
 		return false
 
-	case reflect.Struct:
-		switch rv.Type() {
+	case reflect.Struct, reflect.Interface:
+		switch rt := rv.Type(); rt {
 		case typeTag:
-			tag := rv.Interface().(Tag)
+			var tag Tag
+			if rv.CanAddr() {
+				tag = *rv.Addr().Interface().(*Tag)
+			} else {
+				tag = rv.Interface().(Tag)
+			}
 			return isHashableValue(reflect.ValueOf(tag.Content))
+		case typeTime:
+			return true
 		case typeBigInt:
 			return false
+		default:
+			// Both Type.Comparable() and Value.Comparable() checks are needed.
+			// - Type.Comparable() returns true for interface types, so
+			//   Value.Comparable() is needed to check the dynamic value.
+			// - Value.Comparable() returns true for zero-length array of interface,
+			//   array, or struct type (as of go1.27.1), so Type.Comparable() is
+			//   needed to reject zero-length array of uncomparable type.
+			return rt.Comparable() && rv.Comparable()
+		}
+
+	case reflect.Array:
+		switch rt := rv.Type(); rt.Elem().Kind() {
+		case reflect.Slice, reflect.Map, reflect.Func:
+			return false
+
+		case reflect.Struct, reflect.Array, reflect.Interface:
+			return rt.Comparable() && rv.Comparable()
 		}
 	}
+
 	return true
 }
 
@@ -3172,7 +3446,7 @@ func isHashableValue(rv reflect.Value) bool {
 // This function also handles nested tags.
 // CBOR data is already verified to be well-formed before this function is used,
 // so the recursion won't exceed max nested levels.
-func convertByteSliceToByteString(v interface{}) (interface{}, bool) {
+func convertByteSliceToByteString(v any) (any, bool) {
 	switch v := v.(type) {
 	case []byte:
 		return ByteString(v), true
