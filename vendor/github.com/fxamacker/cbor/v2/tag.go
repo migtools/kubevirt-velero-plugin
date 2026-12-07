@@ -1,3 +1,6 @@
+// Copyright (c) Faye Amacker. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+
 package cbor
 
 import (
@@ -7,23 +10,50 @@ import (
 	"sync"
 )
 
-// Tag represents CBOR tag data, including tag number and unmarshaled tag content. Marshaling and
-// unmarshaling of tag content is subject to any encode and decode options that would apply to
-// enclosed data item if it were to appear outside of a tag.
+// Tag represents a tagged data item (CBOR major type 6), comprising a tag number and the unmarshaled tag content.
+// NOTE: The same encoding and decoding options that apply to untagged CBOR data items also applies to tag content
+// during encoding and decoding.
 type Tag struct {
 	Number  uint64
-	Content interface{}
+	Content any
 }
 
-// RawTag represents CBOR tag data, including tag number and raw tag content.
-// RawTag implements Unmarshaler and Marshaler interfaces.
+// RawTag represents a tagged data item (CBOR major type 6), comprising a tag number and the raw tag content.
+// The raw tag content (enclosed data item) is a CBOR-encoded data item.
+// RawTag can be used to delay decoding a CBOR data item or precompute encoding a CBOR data item.
 type RawTag struct {
 	Number  uint64
 	Content RawMessage
 }
 
-// UnmarshalCBOR sets *t with tag number and raw tag content copied from data.
+// UnmarshalCBOR sets *t with the tag number and the raw tag content copied from data.
+//
+// Deprecated: No longer used by this codec; kept for compatibility
+// with user apps that directly call this function.
 func (t *RawTag) UnmarshalCBOR(data []byte) error {
+	if t == nil {
+		return errors.New("cbor.RawTag: UnmarshalCBOR on nil pointer")
+	}
+
+	d := decoder{data: data, dm: defaultDecMode}
+
+	// Check if data is a well-formed CBOR data item.
+	// RawTag.UnmarshalCBOR() is exported, so
+	// the codec needs to support same behavior for:
+	// - Unmarshal(data, *RawTag)
+	// - RawTag.UnmarshalCBOR(data)
+	err := d.wellformed(false, false)
+	if err != nil {
+		return err
+	}
+
+	return t.unmarshalCBOR(data)
+}
+
+// unmarshalCBOR sets *t with the tag number and the raw tag content copied from data.
+// This function assumes data is well-formed, and does not perform bounds checking.
+// This function is called by Unmarshal().
+func (t *RawTag) unmarshalCBOR(data []byte) error {
 	if t == nil {
 		return errors.New("cbor.RawTag: UnmarshalCBOR on nil pointer")
 	}
@@ -36,7 +66,7 @@ func (t *RawTag) UnmarshalCBOR(data []byte) error {
 	d := decoder{data: data, dm: defaultDecMode}
 
 	// Unmarshal tag number.
-	typ, _, num := d.getHead()
+	typ, _, num := d.readHead()
 	if typ != cborTypeTag {
 		return &UnmarshalTypeError{CBORType: typ.String(), GoType: typeRawTag.String()}
 	}
@@ -53,25 +83,18 @@ func (t *RawTag) UnmarshalCBOR(data []byte) error {
 func (t RawTag) MarshalCBOR() ([]byte, error) {
 	if t.Number == 0 && len(t.Content) == 0 {
 		// Marshal uninitialized cbor.RawTag
-		b := make([]byte, len(cborNil))
-		copy(b, cborNil)
-		return b, nil
+		return []byte{cborNil}, nil
 	}
-
-	e := getEncodeBuffer()
-
-	encodeHead(e, byte(cborTypeTag), t.Number)
 
 	content := t.Content
 	if len(content) == 0 {
-		content = cborNil
+		content = []byte{cborNil}
 	}
 
-	buf := make([]byte, len(e.Bytes())+len(content))
-	n := copy(buf, e.Bytes())
-	copy(buf[n:], content)
+	buf := make([]byte, 0, encodedHeadLength(t.Number)+len(content))
+	buf = appendHead(buf, byte(cborTypeTag), t.Number)
+	buf = append(buf, content...)
 
-	putEncodeBuffer(e)
 	return buf, nil
 }
 
@@ -125,6 +148,7 @@ type TagSet interface {
 	Add(opts TagOptions, contentType reflect.Type, num uint64, nestedNum ...uint64) error
 
 	// Remove removes given tag content type from TagSet.
+	// Remove is a no-op if contentType is nil.
 	Remove(contentType reflect.Type)
 
 	tagProvider
@@ -152,7 +176,7 @@ func (t *tagItem) equalTagNum(num []uint64) bool {
 		return false
 	}
 
-	for i := 0; i < len(t.num); i++ {
+	for i := range len(t.num) {
 		if t.num[i] != num[i] {
 			return false
 		}
@@ -193,7 +217,7 @@ func (t *syncTagSet) Add(opts TagOptions, contentType reflect.Type, num uint64, 
 	if contentType == nil {
 		return errors.New("cbor: cannot add nil content type to TagSet")
 	}
-	for contentType.Kind() == reflect.Ptr {
+	for contentType.Kind() == reflect.Pointer {
 		contentType = contentType.Elem()
 	}
 	tag, err := newTagItem(opts, contentType, num, nestedNum...)
@@ -215,8 +239,12 @@ func (t *syncTagSet) Add(opts TagOptions, contentType reflect.Type, num uint64, 
 }
 
 // Remove removes given tag content type from TagSet.
+// Remove is a no-op if contentType is nil.
 func (t *syncTagSet) Remove(contentType reflect.Type) {
-	for contentType.Kind() == reflect.Ptr {
+	if contentType == nil {
+		return
+	}
+	for contentType.Kind() == reflect.Pointer {
 		contentType = contentType.Elem()
 	}
 	t.Lock()
@@ -271,20 +299,21 @@ func newTagItem(opts TagOptions, contentType reflect.Type, num uint64, nestedNum
 	te.num = append(te.num, nestedNum...)
 
 	// Cache encoded tag numbers
-	e := getEncodeBuffer()
+	headSize := 0
 	for _, n := range te.num {
-		encodeHead(e, byte(cborTypeTag), n)
+		headSize += encodedHeadLength(n)
 	}
-	te.cborTagNum = make([]byte, e.Len())
-	copy(te.cborTagNum, e.Bytes())
-	putEncodeBuffer(e)
+	te.cborTagNum = make([]byte, 0, headSize)
+	for _, n := range te.num {
+		te.cborTagNum = appendHead(te.cborTagNum, byte(cborTypeTag), n)
+	}
 
 	return &te, nil
 }
 
 var (
-	typeTag    = reflect.TypeOf(Tag{})
-	typeRawTag = reflect.TypeOf(RawTag{})
+	typeTag    = reflect.TypeFor[Tag]()
+	typeRawTag = reflect.TypeFor[RawTag]()
 )
 
 // WrongTagError describes mismatch between CBOR tag and registered tag.
