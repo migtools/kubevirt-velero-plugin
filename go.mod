@@ -100,4 +100,4 @@ replace (
 	k8s.io/kube-openapi => k8s.io/kube-openapi v0.0.0-20230501164219-8b0f38b5fd1f
 )
 
-replace github.com/vmware-tanzu/velero => github.com/openshift/velero v0.10.2-0.20261023033737-872792ffd31c
+replace github.com/vmware-tanzu/velero => github.com/openshift/velero v0.10.2-0.20261216112205-b18cdc4c91df
